@@ -3,7 +3,14 @@
 //!
 //! Rule:
 //! - Look at the first window (from the top of the window order) that
-//!   contains the position of the clock.
+//!   contains the position of the clock. Taskbars and tool windows
+//!   (overlays) are not used: the program looks through them.
+//!   - Taskbar: the clock is directly below the taskbar in the window order.
+//!     An auto-hide taskbar that slides into view over a full-screen video
+//!     must not show the clock again.
+//!   - Tool windows (WS_EX_TOOLWINDOW): overlays such as PowerToys FancyZones
+//!     or the NVIDIA overlay. They can have the full monitor size and no
+//!     title bar, but they are not full-screen applications.
 //! - That window is a full-screen window if its rectangle is exactly the
 //!   monitor rectangle and it has no title bar, and it is not the desktop.
 //! - A maximized window is not a full-screen window: it has a title bar, or
@@ -19,13 +26,28 @@ pub struct WindowInfo {
     pub has_caption: bool,
     /// Window class name. Used to exclude the desktop and for the log.
     pub class_name: String,
-    /// Window style and extended style. Only for the diagnostic log.
+    /// Window style and extended style. The extended style finds tool
+    /// windows. Both are also written to the diagnostic log.
     pub style: u32,
     pub ex_style: u32,
 }
 
 /// Window class names of the Windows desktop background.
 const DESKTOP_CLASSES: [&str; 2] = ["Progman", "WorkerW"];
+
+/// Window class names of the Windows taskbar: main monitor and other monitors.
+const TASKBAR_CLASSES: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+
+/// Extended window style of a tool window (WS_EX_TOOLWINDOW).
+const EX_TOOLWINDOW: u32 = 0x0000_0080;
+
+/// True if the full-screen check looks through this window.
+fn is_ignored(window: &WindowInfo) -> bool {
+    window.ex_style & EX_TOOLWINDOW != 0
+        || TASKBAR_CLASSES
+            .iter()
+            .any(|c| window.class_name.eq_ignore_ascii_case(c))
+}
 
 fn contains(rect: Rect, point: (i32, i32)) -> bool {
     point.0 >= rect.left && point.0 < rect.right && point.1 >= rect.top && point.1 < rect.bottom
@@ -49,7 +71,9 @@ pub fn fullscreen_below(
     monitor: Rect,
     clock_point: (i32, i32),
 ) -> Option<&WindowInfo> {
-    let first = windows.iter().find(|w| contains(w.rect, clock_point))?;
+    let first = windows
+        .iter()
+        .find(|w| contains(w.rect, clock_point) && !is_ignored(w))?;
     if is_fullscreen_window(first, monitor) {
         Some(first)
     } else {
@@ -105,6 +129,75 @@ mod tests {
             style: 0,
             ex_style: 0,
         }
+    }
+
+    fn tool_window(rect: Rect, class_name: &str) -> WindowInfo {
+        WindowInfo {
+            ex_style: EX_TOOLWINDOW,
+            ..window(rect, false, class_name)
+        }
+    }
+
+    // Values from the user's log (2026-12-15, build M2d).
+    const TASKBAR_IN_VIEW: Rect = Rect {
+        left: -3440,
+        top: 1392,
+        right: 0,
+        bottom: 1440,
+    };
+
+    #[test]
+    fn taskbar_over_a_full_screen_video_keeps_the_clock_hidden() {
+        let list = [
+            window(TASKBAR_IN_VIEW, false, "Shell_SecondaryTrayWnd"),
+            window(MONITOR, false, "PotPlayer64"),
+            window(MONITOR, false, "Progman"),
+        ];
+        let found = fullscreen_below(&list, MONITOR, POINT);
+        assert_eq!(found.map(|w| w.class_name.as_str()), Some("PotPlayer64"));
+    }
+
+    #[test]
+    fn taskbar_over_the_desktop_does_not_hide_the_clock() {
+        let list = [
+            window(TASKBAR_IN_VIEW, false, "Shell_SecondaryTrayWnd"),
+            window(MONITOR, false, "Progman"),
+        ];
+        assert!(fullscreen_below(&list, MONITOR, POINT).is_none());
+    }
+
+    #[test]
+    fn overlay_tool_window_does_not_hide_the_clock() {
+        let list = [
+            tool_window(MONITOR, "FancyZones_ZonesOverlay"),
+            window(MONITOR, false, "Progman"),
+        ];
+        assert!(fullscreen_below(&list, MONITOR, POINT).is_none());
+    }
+
+    #[test]
+    fn overlay_tool_window_over_a_full_screen_video_keeps_the_clock_hidden() {
+        let list = [
+            tool_window(MONITOR, "CEF-OSC-WIDGET"),
+            window(MONITOR, false, "PotPlayer64"),
+        ];
+        assert!(fullscreen_below(&list, MONITOR, POINT).is_some());
+    }
+
+    #[test]
+    fn window_of_the_video_program_after_full_screen_shows_the_clock() {
+        // PotPlayer in a normal window, from the log.
+        let normal = Rect {
+            left: -2157,
+            top: 10,
+            right: -10,
+            bottom: 1430,
+        };
+        let list = [
+            window(normal, true, "PotPlayer64"),
+            window(MONITOR, false, "Progman"),
+        ];
+        assert!(fullscreen_below(&list, MONITOR, POINT).is_none());
     }
 
     #[test]
