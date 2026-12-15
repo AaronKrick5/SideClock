@@ -507,9 +507,21 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> BOOL {
     BOOL::from(list.len() < 4000)
 }
 
-/// Visible top-level windows of other programs, in window order from top to
-/// bottom. Only position, style, and class name are read.
-pub fn visible_windows() -> Vec<WindowInfo> {
+/// Data of one top-level window, before any filter.
+struct RawWindow {
+    rect: Rect,
+    visible: bool,
+    iconic: bool,
+    /// DWM cloak value. 0: not cloaked. None: unknown.
+    cloaked: Option<u32>,
+    style: u32,
+    ex_style: u32,
+    class_name: String,
+}
+
+/// All top-level windows in window order from top to bottom.
+/// Only position, state, style, and class name are read.
+fn all_windows() -> Vec<RawWindow> {
     let mut handles: Vec<HWND> = Vec::new();
     // SAFETY: the callback only uses the vector pointer during this call.
     unsafe {
@@ -524,15 +536,10 @@ pub fn visible_windows() -> Vec<WindowInfo> {
         // SAFETY: all calls only read data of a window handle. If the window
         // was closed in the meantime, the calls fail and the window is skipped.
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
                 continue;
             }
-            // Click-through overlay windows are not applications.
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if ex_style & WS_EX_TRANSPARENT.0 != 0 {
-                continue;
-            }
-            // "Cloaked" windows exist but Windows does not show them.
             let mut cloaked = 0u32;
             let cloak_known = DwmGetWindowAttribute(
                 hwnd,
@@ -541,35 +548,111 @@ pub fn visible_windows() -> Vec<WindowInfo> {
                 size_of::<u32>() as u32,
             )
             .is_ok();
-            if cloak_known && cloaked != 0 {
-                continue;
-            }
             let mut class_buffer = [0u16; 128];
             let length = GetClassNameW(hwnd, &mut class_buffer).max(0) as usize;
-            let class_name = String::from_utf16_lossy(&class_buffer[..length.min(128)]);
-            if class_name.starts_with("WindowsClock.") {
-                continue;
-            }
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
-                continue;
-            }
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            list.push(WindowInfo {
+            list.push(RawWindow {
                 rect: Rect {
                     left: r.left,
                     top: r.top,
                     right: r.right,
                     bottom: r.bottom,
                 },
-                has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
-                class_name,
-                style,
-                ex_style,
+                visible: IsWindowVisible(hwnd).as_bool(),
+                iconic: IsIconic(hwnd).as_bool(),
+                cloaked: cloak_known.then_some(cloaked),
+                style: GetWindowLongW(hwnd, GWL_STYLE) as u32,
+                ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+                class_name: String::from_utf16_lossy(&class_buffer[..length.min(128)]),
             });
         }
     }
     list
+}
+
+/// Reason why a window is not used by the full-screen check, or None if it is used.
+fn skip_reason(w: &RawWindow) -> Option<&'static str> {
+    if !w.visible {
+        Some("not visible")
+    } else if w.iconic {
+        Some("minimized")
+    } else if w.ex_style & WS_EX_TRANSPARENT.0 != 0 {
+        // Click-through overlay windows are not applications.
+        Some("click-through")
+    } else if w.cloaked.is_some_and(|c| c != 0) {
+        // "Cloaked" windows exist but Windows does not show them.
+        Some("cloaked")
+    } else if w.class_name.starts_with("WindowsClock.") {
+        Some("own window")
+    } else {
+        None
+    }
+}
+
+/// Visible top-level windows of other programs, in window order from top to
+/// bottom. Only position, style, and class name are read.
+pub fn visible_windows() -> Vec<WindowInfo> {
+    all_windows()
+        .into_iter()
+        .filter(|w| skip_reason(w).is_none())
+        .map(|w| WindowInfo {
+            rect: w.rect,
+            has_caption: w.style & WS_CAPTION.0 == WS_CAPTION.0,
+            class_name: w.class_name,
+            style: w.style,
+            ex_style: w.ex_style,
+        })
+        .collect()
+}
+
+/// Diagnostic text (build M2c): the windows that the full-screen check does
+/// not use, from the top of the window order down to the first used window
+/// that contains the point. Hidden windows are listed by class name only.
+pub fn skipped_windows_report(point: (i32, i32)) -> String {
+    let mut shown = Vec::new();
+    let mut hidden = Vec::new();
+    for w in all_windows() {
+        let inside = point.0 >= w.rect.left
+            && point.0 < w.rect.right
+            && point.1 >= w.rect.top
+            && point.1 < w.rect.bottom;
+        if !inside {
+            continue;
+        }
+        match skip_reason(&w) {
+            None => break,
+            Some("not visible") => {
+                if hidden.len() < 12 && !hidden.contains(&w.class_name) {
+                    hidden.push(w.class_name);
+                }
+            }
+            Some(reason) if shown.len() < 6 => shown.push(format!(
+                "[{} ({},{})-({},{}) {} cloak={:?} style={:08X} exstyle={:08X}]",
+                w.class_name,
+                w.rect.left,
+                w.rect.top,
+                w.rect.right,
+                w.rect.bottom,
+                reason,
+                w.cloaked,
+                w.style,
+                w.ex_style
+            )),
+            Some(_) => {}
+        }
+    }
+    format!(
+        "skipped: {}; not visible: {}",
+        if shown.is_empty() {
+            "none".to_string()
+        } else {
+            shown.join(" ")
+        },
+        if hidden.is_empty() {
+            "none".to_string()
+        } else {
+            hidden.join(", ")
+        }
+    )
 }
 
 // ---------------------------------------------------------------------------
