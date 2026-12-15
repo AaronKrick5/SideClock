@@ -19,6 +19,9 @@ pub struct WindowInfo {
     pub has_caption: bool,
     /// Window class name. Used to exclude the desktop and for the log.
     pub class_name: String,
+    /// Window style and extended style. Only for the diagnostic log.
+    pub style: u32,
+    pub ex_style: u32,
 }
 
 /// Window class names of the Windows desktop background.
@@ -54,6 +57,34 @@ pub fn fullscreen_below(
     }
 }
 
+/// Diagnostic text: the first windows (from the top) that contain the
+/// clock point, with rectangle, title bar flag, and styles.
+pub fn describe_below(windows: &[WindowInfo], clock_point: (i32, i32), max: usize) -> String {
+    let parts: Vec<String> = windows
+        .iter()
+        .filter(|w| contains(w.rect, clock_point))
+        .take(max)
+        .map(|w| {
+            format!(
+                "[{} ({},{})-({},{}) caption={} style={:08X} exstyle={:08X}]",
+                w.class_name,
+                w.rect.left,
+                w.rect.top,
+                w.rect.right,
+                w.rect.bottom,
+                w.has_caption,
+                w.style,
+                w.ex_style
+            )
+        })
+        .collect();
+    if parts.is_empty() {
+        "no window".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,7 +102,28 @@ mod tests {
             rect,
             has_caption,
             class_name: class_name.into(),
+            style: 0,
+            ex_style: 0,
         }
+    }
+
+    #[test]
+    fn description_lists_only_windows_below_the_clock() {
+        let elsewhere = Rect {
+            left: -3440,
+            top: 0,
+            right: -2000,
+            bottom: 700,
+        };
+        let list = [
+            window(elsewhere, true, "Notepad"),
+            window(MONITOR, false, "GameWindow"),
+            window(MONITOR, false, "Progman"),
+        ];
+        let text = describe_below(&list, POINT, 1);
+        assert!(text.starts_with("[GameWindow (-3440,0)-(0,1440) caption=false"));
+        assert!(!text.contains("Notepad") && !text.contains("Progman"));
+        assert_eq!(describe_below(&[], POINT, 3), "no window");
     }
 
     #[test]

@@ -27,6 +27,8 @@ struct Clock {
     window: ClockWindow,
     /// True while a full-screen application is below the clock.
     hidden_for_fullscreen: bool,
+    /// Last diagnostic text of the windows below the clock (build M2b only).
+    last_report: String,
 }
 
 struct App {
@@ -312,6 +314,7 @@ impl App {
                         key: key.clone(),
                         window,
                         hidden_for_fullscreen: false,
+                        last_report: String::new(),
                     }),
                     Err(error) => log(&format!("cannot create clock window: {error}")),
                 }
@@ -348,6 +351,23 @@ impl App {
             let point = win::clock_point(monitor.rect, monitor.dpi);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = found.is_some();
+            // Diagnostic (build M2b): write the windows below the clock when they change.
+            let report = format!(
+                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {}",
+                monitor.name,
+                monitor.rect.left,
+                monitor.rect.top,
+                monitor.rect.right,
+                monitor.rect.bottom,
+                point.0,
+                point.1,
+                hide,
+                fullscreen::describe_below(&windows, point, 3)
+            );
+            if report != clock.last_report {
+                log(&report);
+                clock.last_report = report;
+            }
             if hide != clock.hidden_for_fullscreen {
                 clock.hidden_for_fullscreen = hide;
                 changed = true;

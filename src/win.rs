@@ -564,6 +564,8 @@ pub fn visible_windows() -> Vec<WindowInfo> {
                 },
                 has_caption: style & WS_CAPTION.0 == WS_CAPTION.0,
                 class_name,
+                style,
+                ex_style,
             });
         }
     }
