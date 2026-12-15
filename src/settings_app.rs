@@ -13,7 +13,7 @@ use crate::logging;
 use crate::monitors;
 use crate::settings_ui::{MonitorEntry, SettingsState};
 use crate::win;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -96,7 +96,7 @@ pub fn run() {
 
 /// Read the settings file. A missing or damaged file gives default settings
 /// (the clock program renames a damaged file at its start).
-fn read_config(path: &PathBuf) -> Config {
+fn read_config(path: &Path) -> Config {
     match Config::read(path) {
         Ok(config) => config,
         Err(error) => {
@@ -108,7 +108,7 @@ fn read_config(path: &PathBuf) -> Config {
     }
 }
 
-fn modified_time(path: &PathBuf) -> Option<SystemTime> {
+fn modified_time(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
