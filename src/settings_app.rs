@@ -11,7 +11,7 @@ use crate::config::{self, Config};
 use crate::icon;
 use crate::logging;
 use crate::monitors;
-use crate::settings_ui::{MonitorEntry, SettingsState};
+use crate::settings_ui::{FormatPreview, MonitorEntry, SettingsState};
 use crate::win;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,7 +74,7 @@ pub fn run() {
             let monitors = monitor_entries();
             let modified = modified_time(&path);
             Ok(Box::new(SettingsApp {
-                state: SettingsState::new(config, monitors),
+                state: SettingsState::new(config, monitors, win::font_names(), Box::new(preview)),
                 path,
                 changed_at: None,
                 file_time: modified,
@@ -105,6 +105,16 @@ fn read_config(path: &Path) -> Config {
             ));
             Config::default()
         }
+    }
+}
+
+/// Preview in the Format tab: the same text as the clock makes.
+fn preview(config: &Config) -> FormatPreview {
+    let made = crate::app::make_clock_text(config);
+    FormatPreview {
+        text: made.text,
+        time_problem: made.time_problem.is_some(),
+        date_problem: made.date_problem.is_some(),
     }
 }
 

@@ -127,6 +127,8 @@ pub fn run() {
         }
     };
 
+    log(&format!("settings: {}", describe_config(&config)));
+
     APP.with(|cell| {
         *cell.borrow_mut() = Some(App {
             config,
@@ -336,8 +338,6 @@ impl App {
                     describe_changes(&self.config, &config)
                 ));
                 self.config = config;
-                // The log line with the monitor list contains the settings.
-                self.logged_layout.clear();
                 for clock in &mut self.clocks {
                     clock.last_report.clear();
                 }
@@ -369,7 +369,7 @@ impl App {
             .iter()
             .map(|m| {
                 format!(
-                    "[{} | model={} | connector={} | {},{} {}x{} | dpi={} | selected={} | position: {}]",
+                    "[{} | model={} | connector={} | {},{} {}x{} | dpi={} | selected={}]",
                     m.name,
                     if m.stable {
                         m.model.as_str()
@@ -382,8 +382,7 @@ impl App {
                     m.rect.width(),
                     m.rect.height(),
                     m.dpi,
-                    self.is_selected(m),
-                    describe_settings(&self.settings_for(m))
+                    self.is_selected(m)
                 )
             })
             .collect::<Vec<_>>()
@@ -558,37 +557,12 @@ impl App {
     /// A custom format that Windows cannot use is replaced by the regional
     /// format, and the problem is written to the log one time.
     fn clock_text(&mut self) -> String {
-        let now = win::local_now();
-        let mut problems = Vec::new();
-
-        let custom_time = timefmt::custom_pattern(&self.config.time_format);
-        let time = custom_time
-            .and_then(|p| {
-                let text = win::format_time(&now, Some(p), true);
-                if text.is_none() {
-                    problems.push(format!("time format '{p}'"));
-                }
-                text
-            })
-            .or_else(|| win::format_time(&now, None, self.config.show_seconds))
-            .unwrap_or_else(|| "--:--".to_string());
-
-        let date = if self.config.show_date {
-            let custom_date = timefmt::custom_pattern(&self.config.date_format);
-            custom_date
-                .and_then(|p| {
-                    let text = win::format_date(&now, Some(p));
-                    if text.is_none() {
-                        problems.push(format!("date format '{p}'"));
-                    }
-                    text
-                })
-                .or_else(|| win::format_date(&now, None))
-        } else {
-            None
-        };
-
-        let problem = problems.join(", ");
+        let made = make_clock_text(&self.config);
+        let problem = [made.time_problem, made.date_problem]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
         if problem != self.logged_format_problem {
             if !problem.is_empty() {
                 log(&format!(
@@ -597,7 +571,7 @@ impl App {
             }
             self.logged_format_problem = problem;
         }
-        timefmt::clock_text(&time, date.as_deref())
+        made.text
     }
 
     /// Draw the current time on all clock windows at their monitor positions.
@@ -760,6 +734,75 @@ impl App {
     }
 }
 
+/// Clock text for the current time, and the custom formats that Windows
+/// cannot use (the regional format is used for them).
+pub struct ClockText {
+    pub text: String,
+    pub time_problem: Option<String>,
+    pub date_problem: Option<String>,
+}
+
+/// Make the clock text with the settings. Also used for the preview in the
+/// settings window, so the preview is always the same as the clock.
+pub fn make_clock_text(config: &Config) -> ClockText {
+    let now = win::local_now();
+    let mut time_problem = None;
+    let mut date_problem = None;
+
+    let time = timefmt::custom_pattern(&config.time_format)
+        .and_then(|p| {
+            let text = win::format_time(&now, Some(p), true);
+            if text.is_none() {
+                time_problem = Some(format!("time format '{p}'"));
+            }
+            text
+        })
+        .or_else(|| win::format_time(&now, None, config.show_seconds))
+        .unwrap_or_else(|| "--:--".to_string());
+
+    let date = if config.show_date {
+        timefmt::custom_pattern(&config.date_format)
+            .and_then(|p| {
+                let text = win::format_date(&now, Some(p));
+                if text.is_none() {
+                    date_problem = Some(format!("date format '{p}'"));
+                }
+                text
+            })
+            .or_else(|| win::format_date(&now, None))
+    } else {
+        None
+    };
+
+    ClockText {
+        text: timefmt::clock_text(&time, date.as_deref()),
+        time_problem,
+        date_problem,
+    }
+}
+
+/// Short text for the log: the clock settings at start.
+fn describe_config(c: &Config) -> String {
+    let mut parts = vec![format!(
+        "default settings = {}",
+        describe_settings(&c.defaults)
+    )];
+    for m in &c.monitors {
+        if let Some(own) = &m.custom {
+            parts.push(format!(
+                "{} own settings = {}",
+                m.name,
+                describe_settings(own)
+            ));
+        }
+    }
+    parts.push(format!(
+        "time format = '{}', date format = '{}'",
+        c.time_format, c.date_format
+    ));
+    parts.join("; ")
+}
+
 /// Short text for the log: which settings changed.
 fn describe_changes(old: &Config, new: &Config) -> String {
     let mut parts = Vec::new();
@@ -788,6 +831,12 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             }
         }
     }
+    if old.time_format != new.time_format {
+        parts.push(format!("time format = '{}'", new.time_format));
+    }
+    if old.date_format != new.date_format {
+        parts.push(format!("date format = '{}'", new.date_format));
+    }
     if old.show_date != new.show_date {
         parts.push(format!("show date = {}", new.show_date));
     }
@@ -805,11 +854,19 @@ fn describe_changes(old: &Config, new: &Config) -> String {
 }
 
 fn describe_settings(s: &ClockSettings) -> String {
-    format!(
+    let position = format!(
         "{:?} {:?}, offset x={} y={}, text {:?}",
         s.vertical, s.horizontal, s.offset_x, s.offset_y, s.text_align
     )
-    .to_lowercase()
+    .to_lowercase();
+    format!(
+        "{position}, font '{}' {} pt, color {} on {} at {} %",
+        s.font,
+        s.font_size,
+        s.text_color.to_hex(),
+        s.background_color.to_hex(),
+        s.background_opacity
+    )
 }
 
 fn separator() -> MenuItem {

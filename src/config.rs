@@ -55,6 +55,51 @@ pub enum TextAlign {
 
 /// Largest offset from a monitor edge, in pixels at 100 % scaling.
 pub const MAX_OFFSET: i32 = 2000;
+/// Allowed text size in points.
+pub const MIN_FONT_SIZE: i32 = 8;
+pub const MAX_FONT_SIZE: i32 = 32;
+/// Default font: the clock look of builds M1 to M4a, close to the taskbar text.
+pub const DEFAULT_FONT: &str = "Segoe UI Semibold";
+/// Longest font name that Windows accepts (31 characters).
+pub const MAX_FONT_NAME: usize = 31;
+
+/// A color, saved as text `#RRGGBB` so the settings file is easy to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    pub const WHITE: Rgb = Rgb(255, 255, 255);
+    pub const BLACK: Rgb = Rgb(0, 0, 0);
+
+    pub fn to_hex(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.0, self.1, self.2)
+    }
+
+    /// Read `#RRGGBB` or `RRGGBB` (upper or lower case). None if not valid.
+    pub fn from_hex(text: &str) -> Option<Rgb> {
+        let t = text.trim();
+        let t = t.strip_prefix('#').unwrap_or(t);
+        if t.len() != 6 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let part = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).ok();
+        Some(Rgb(part(0)?, part(2)?, part(4)?))
+    }
+}
+
+impl Serialize for Rgb {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgb {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Rgb::from_hex(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("not a color #RRGGBB: {text}")))
+    }
+}
 
 /// Settings of one clock: the default settings, or the own settings of one
 /// monitor (FR-23). Build M4a: position and text alignment. Fields that a
@@ -70,6 +115,14 @@ pub struct ClockSettings {
     /// Distance from the top or bottom monitor edge, in pixels at 100 % scaling.
     pub offset_y: i32,
     pub text_align: TextAlign,
+    /// Windows font name, for example `Segoe UI Semibold`.
+    pub font: String,
+    /// Text size in points.
+    pub font_size: i32,
+    pub text_color: Rgb,
+    pub background_color: Rgb,
+    /// Opacity of the background, 0 (none) to 100 (solid).
+    pub background_opacity: u8,
 }
 
 impl Default for ClockSettings {
@@ -80,19 +133,39 @@ impl Default for ClockSettings {
             offset_x: 10,
             offset_y: 10,
             text_align: TextAlign::Center,
+            font: DEFAULT_FONT.to_string(),
+            font_size: 12,
+            text_color: Rgb::WHITE,
+            background_color: Rgb::BLACK,
+            // 67 % is about 170 of 255, the background of builds M1 to M4a.
+            background_opacity: 67,
         }
     }
 }
 
 impl ClockSettings {
-    /// The same settings with offsets limited to the allowed range, so that
-    /// a hand-edited file cannot move the clock off the monitor.
+    /// The same settings with all values in the allowed range, so that a
+    /// hand-edited file cannot move the clock off the monitor or break it.
     pub fn limited(&self) -> ClockSettings {
+        let font = self.font.trim();
+        let font = if font.is_empty() || font.chars().count() > MAX_FONT_NAME {
+            DEFAULT_FONT.to_string()
+        } else {
+            font.to_string()
+        };
         ClockSettings {
             offset_x: self.offset_x.clamp(0, MAX_OFFSET),
             offset_y: self.offset_y.clamp(0, MAX_OFFSET),
+            font,
+            font_size: self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            background_opacity: self.background_opacity.min(100),
             ..self.clone()
         }
+    }
+
+    /// Background opacity as a value 0 to 255.
+    pub fn background_alpha(&self) -> u8 {
+        ((u32::from(self.background_opacity.min(100)) * 255 + 50) / 100) as u8
     }
 }
 
@@ -495,6 +568,8 @@ mod tests {
                 offset_x: -5,
                 offset_y: 99_999,
                 text_align: TextAlign::Left,
+                text_color: Rgb(1, 2, 3),
+                ..ClockSettings::default()
             },
             ..Config::default()
         };
@@ -504,6 +579,53 @@ mod tests {
         assert_eq!(Config::parse(&text).unwrap(), c);
         let used = c.clock_settings("x", "y", 1);
         assert_eq!((used.offset_x, used.offset_y), (0, MAX_OFFSET));
+    }
+
+    #[test]
+    fn colors_as_text() {
+        assert_eq!(Rgb(255, 128, 0).to_hex(), "#FF8000");
+        assert_eq!(Rgb::from_hex("#ff8000"), Some(Rgb(255, 128, 0)));
+        assert_eq!(Rgb::from_hex(" 00ff00 "), Some(Rgb(0, 255, 0)));
+        assert_eq!(Rgb::from_hex("#12345"), None);
+        assert_eq!(Rgb::from_hex("#GG0000"), None);
+        assert_eq!(Rgb::from_hex("#ÄÄ0000"), None);
+    }
+
+    #[test]
+    fn appearance_defaults_and_limits() {
+        let d = ClockSettings::default();
+        assert_eq!(d.background_alpha(), 171);
+        let text = r#"{"version":2,"defaults":{"vertical":"top"}}"#;
+        let c = Config::parse(text).unwrap();
+        assert_eq!(c.defaults.font, DEFAULT_FONT);
+        assert_eq!(c.defaults.text_color, Rgb::WHITE);
+        let bad = ClockSettings {
+            font: "  ".into(),
+            font_size: 99,
+            background_opacity: 250,
+            ..d.clone()
+        };
+        let l = bad.limited();
+        assert_eq!(
+            (l.font.as_str(), l.font_size, l.background_opacity),
+            (DEFAULT_FONT, MAX_FONT_SIZE, 100)
+        );
+        let long = ClockSettings {
+            font: "x".repeat(40),
+            ..d
+        };
+        assert_eq!(long.limited().font, DEFAULT_FONT);
+    }
+
+    #[test]
+    fn bad_color_in_file_is_reported() {
+        let text = r##"{"version":2,"defaults":{"text_color":"red"}}"##;
+        assert!(Config::parse(text).is_err());
+        let text = r##"{"version":2,"defaults":{"text_color":"#FF0000"}}"##;
+        assert_eq!(
+            Config::parse(text).unwrap().defaults.text_color,
+            Rgb(255, 0, 0)
+        );
     }
 
     #[test]

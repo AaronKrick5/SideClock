@@ -33,9 +33,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT, TextOutW,
+    EnumFontFamiliesExW, FW_NORMAL, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC,
+    HGDIOBJ, HMONITOR, LOGFONTW, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -158,6 +158,51 @@ pub fn notify_existing_instance() -> bool {
         }
         _ => false,
     }
+}
+
+/// Names of the installed fonts, sorted, without the vertical fonts
+/// (names that start with `@`).
+pub fn font_names() -> Vec<String> {
+    unsafe extern "system" fn add_font(
+        font: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _kind: u32,
+        list: LPARAM,
+    ) -> i32 {
+        // SAFETY: Windows gives a valid LOGFONTW for each font. `list` is the
+        // pointer to the vector below, which lives until EnumFontFamiliesExW returns.
+        let (font, list) = unsafe { (&*font, &mut *(list.0 as *mut Vec<String>)) };
+        let len = font.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+        let name = String::from_utf16_lossy(&font.lfFaceName[..len]);
+        if !name.is_empty() && !name.starts_with('@') {
+            list.push(name);
+        }
+        1
+    }
+
+    let mut list: Vec<String> = Vec::new();
+    let filter = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    // SAFETY: the screen drawing context is released below. The callback only
+    // uses `list` while this function runs.
+    unsafe {
+        let dc = GetDC(None);
+        if !dc.0.is_null() {
+            EnumFontFamiliesExW(
+                dc,
+                &filter,
+                Some(add_font),
+                LPARAM(&mut list as *mut Vec<String> as isize),
+                0,
+            );
+            ReleaseDC(None, dc);
+        }
+    }
+    list.sort_by_key(|n| n.to_lowercase());
+    list.dedup();
+    list
 }
 
 /// Tell the running clock program that the settings file changed.
@@ -1094,13 +1139,9 @@ pub fn display_targets() -> Vec<DisplayTarget> {
 // Clock windows
 // ---------------------------------------------------------------------------
 
-/// Font size of the clock text in points.
-const FONT_POINTS: i32 = 12;
 /// Space between the text and the edge of the clock window, in units of 1/96 inch.
 const PADDING_X: i32 = 10;
 const PADDING_Y: i32 = 4;
-/// Opacity of the dark background behind the text (0 to 255).
-const BACKGROUND_ALPHA: u8 = 170;
 
 /// A point that is always inside the clock window of the given monitor.
 /// Used to find the window that is below the clock.
@@ -1206,7 +1247,8 @@ impl ClockWindow {
         if lines.is_empty() {
             return Err("empty text".into());
         }
-        let font_height = -geometry::points_to_pixels(FONT_POINTS, dpi);
+        let font_height = -geometry::points_to_pixels(settings.font_size, dpi);
+        let face = HSTRING::from(settings.font.as_str());
         let pad_x = geometry::scale(PADDING_X, dpi);
         let pad_y = geometry::scale(PADDING_Y, dpi);
         let offset_x = geometry::scale(settings.offset_x, dpi);
@@ -1224,7 +1266,8 @@ impl ClockWindow {
                 0,
                 0,
                 0,
-                FW_SEMIBOLD.0 as i32,
+                // The weight is part of the font name (for example "Segoe UI Semibold").
+                FW_NORMAL.0 as i32,
                 0,
                 0,
                 0,
@@ -1235,7 +1278,7 @@ impl ClockWindow {
                 // correct on a transparent window.
                 ANTIALIASED_QUALITY,
                 0,
-                w!("Segoe UI"),
+                &face,
             );
             let old_font = SelectObject(dc, HGDIOBJ::from(font));
 
@@ -1282,7 +1325,14 @@ impl ClockWindow {
                         bits as *mut u32,
                         (width as usize) * (height as usize),
                     );
-                    render::compose_white_text(pixels, BACKGROUND_ALPHA);
+                    let text = settings.text_color;
+                    let background = settings.background_color;
+                    render::compose_text(
+                        pixels,
+                        (text.0, text.1, text.2),
+                        (background.0, background.1, background.2),
+                        settings.background_alpha(),
+                    );
 
                     let (x, y) = geometry::place(
                         monitor,
