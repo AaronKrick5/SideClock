@@ -15,6 +15,7 @@ const MENU_EXIT: usize = 1;
 const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
 const MENU_FULLSCREEN: usize = 4;
+const MENU_DETAILED_LOG: usize = 5;
 const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
@@ -27,7 +28,7 @@ struct Clock {
     window: ClockWindow,
     /// True while a full-screen application is below the clock.
     hidden_for_fullscreen: bool,
-    /// Last diagnostic text of the windows below the clock (build M2b only).
+    /// Last detailed log text of the windows at the clock position.
     last_report: String,
     /// "Always on top" full-screen window at the clock position while the
     /// hide option is off. The clock is kept in front of it.
@@ -43,6 +44,9 @@ struct App {
     retries: u32,
     /// Last monitor list that was written to the log.
     logged_layout: String,
+    /// Detailed log of the full-screen check. Always off at program start
+    /// and never saved: the user must turn it on in the menu each time.
+    detailed_log: bool,
 }
 
 thread_local! {
@@ -115,6 +119,7 @@ pub fn run() {
             clocks: Vec::new(),
             retries: 0,
             logged_layout: String::new(),
+            detailed_log: false,
         });
     });
 
@@ -175,6 +180,20 @@ fn show_menu() {
             win::quit();
         }
         MENU_SELECT => ask_selection(),
+        MENU_DETAILED_LOG => {
+            with_app(|app| {
+                app.detailed_log = !app.detailed_log;
+                log(&format!(
+                    "option: detailed full-screen log = {} (not saved)",
+                    app.detailed_log
+                ));
+                // Write the current state again when the log is turned on.
+                for clock in &mut app.clocks {
+                    clock.last_report.clear();
+                }
+                app.update_fullscreen();
+            });
+        }
         MENU_FULLSCREEN => {
             with_app(|app| {
                 app.config.hide_on_fullscreen = !app.config.hide_on_fullscreen;
@@ -351,24 +370,27 @@ impl App {
             let point = win::clock_point(monitor.rect, monitor.dpi);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = hide_option && found.is_some();
-            // Diagnostic (builds M2b to M2f): write the windows below the clock when they change.
-            let report = format!(
-                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
-                monitor.name,
-                monitor.rect.left,
-                monitor.rect.top,
-                monitor.rect.right,
-                monitor.rect.bottom,
-                point.0,
-                point.1,
-                hide,
-                fullscreen::describe_below(&windows, point, 3),
-                win::skipped_windows_report(point),
-                win::foreground_report()
-            );
-            if report != clock.last_report {
-                log(&report);
-                clock.last_report = report;
+            // Detailed log (menu option, off at each start): write the windows
+            // at the clock position when they change.
+            if self.detailed_log {
+                let report = format!(
+                    "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
+                    monitor.name,
+                    monitor.rect.left,
+                    monitor.rect.top,
+                    monitor.rect.right,
+                    monitor.rect.bottom,
+                    point.0,
+                    point.1,
+                    hide,
+                    fullscreen::describe_below(&windows, point, 3),
+                    win::skipped_windows_report(point),
+                    win::foreground_report()
+                );
+                if report != clock.last_report {
+                    log(&report);
+                    clock.last_report = report;
+                }
             }
             if hide != clock.hidden_for_fullscreen {
                 clock.hidden_for_fullscreen = hide;
@@ -499,6 +521,13 @@ impl App {
             id: MENU_FULLSCREEN,
             label: "Hide clock for full-screen applications".into(),
             checked: self.config.hide_on_fullscreen,
+            enabled: true,
+            separator: false,
+        });
+        items.push(MenuItem {
+            id: MENU_DETAILED_LOG,
+            label: "Detailed log (until exit)".into(),
+            checked: self.detailed_log,
             enabled: true,
             separator: false,
         });
