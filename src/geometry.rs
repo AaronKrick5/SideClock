@@ -42,9 +42,40 @@ pub fn bottom_right(monitor: Rect, width: i32, height: i32, margin: i32) -> (i32
     (x, y)
 }
 
+/// Layout of text lines in the clock window. Lines are right-aligned, like
+/// the Windows 11 taskbar clock. Input: size (width, height) of each line.
+/// Output: window width, window height, and the top-left position of each line.
+pub fn layout_lines(sizes: &[(i32, i32)], pad_x: i32, pad_y: i32) -> (i32, i32, Vec<(i32, i32)>) {
+    let text_width = sizes.iter().map(|s| s.0).max().unwrap_or(0);
+    let text_height: i32 = sizes.iter().map(|s| s.1).sum();
+    let width = (text_width + 2 * pad_x).max(1);
+    let height = (text_height + 2 * pad_y).max(1);
+    let mut y = pad_y;
+    let mut positions = Vec::with_capacity(sizes.len());
+    for &(w, h) in sizes {
+        positions.push((pad_x + text_width - w, y));
+        y += h;
+    }
+    (width, height, positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_lines_are_right_aligned() {
+        let (w, h, pos) = layout_lines(&[(60, 20), (80, 18)], 10, 4);
+        assert_eq!((w, h), (100, 46));
+        assert_eq!(pos, vec![(30, 4), (10, 24)]);
+    }
+
+    #[test]
+    fn one_line_layout() {
+        let (w, h, pos) = layout_lines(&[(50, 20)], 10, 4);
+        assert_eq!((w, h), (70, 28));
+        assert_eq!(pos, vec![(10, 4)]);
+    }
 
     #[test]
     fn scale_values() {

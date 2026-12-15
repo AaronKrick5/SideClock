@@ -6,6 +6,7 @@ use crate::config::{self, Config, Loaded};
 use crate::fullscreen;
 use crate::logging;
 use crate::monitors::{self, Monitor};
+use crate::timefmt;
 use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,6 +17,8 @@ const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
 const MENU_FULLSCREEN: usize = 4;
 const MENU_DETAILED_LOG: usize = 5;
+const MENU_SHOW_DATE: usize = 6;
+const MENU_SHOW_SECONDS: usize = 7;
 const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
@@ -47,6 +50,9 @@ struct App {
     /// Detailed log of the full-screen check. Always off at program start
     /// and never saved: the user must turn it on in the menu each time.
     detailed_log: bool,
+    /// Last custom format problem written to the log, so that the same
+    /// problem is written only one time.
+    logged_format_problem: String,
 }
 
 thread_local! {
@@ -120,6 +126,7 @@ pub fn run() {
             retries: 0,
             logged_layout: String::new(),
             detailed_log: false,
+            logged_format_problem: String::new(),
         });
     });
 
@@ -180,6 +187,21 @@ fn show_menu() {
             win::quit();
         }
         MENU_SELECT => ask_selection(),
+        MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
+            with_app(|app| {
+                let (name, value) = if choice == MENU_SHOW_DATE {
+                    app.config.show_date = !app.config.show_date;
+                    ("show date", app.config.show_date)
+                } else {
+                    app.config.show_seconds = !app.config.show_seconds;
+                    ("show seconds", app.config.show_seconds)
+                };
+                log(&format!("option: {name} = {value}"));
+                app.save();
+                app.draw_all();
+                app.arm_timer();
+            });
+        }
         MENU_DETAILED_LOG => {
             with_app(|app| {
                 app.detailed_log = !app.detailed_log;
@@ -427,9 +449,55 @@ impl App {
         changed
     }
 
+    /// The clock text for this moment: time line and, if selected, date line.
+    /// A custom format that Windows cannot use is replaced by the regional
+    /// format, and the problem is written to the log one time.
+    fn clock_text(&mut self) -> String {
+        let now = win::local_now();
+        let mut problems = Vec::new();
+
+        let custom_time = timefmt::custom_pattern(&self.config.time_format);
+        let time = custom_time
+            .and_then(|p| {
+                let text = win::format_time(&now, Some(p), true);
+                if text.is_none() {
+                    problems.push(format!("time format '{p}'"));
+                }
+                text
+            })
+            .or_else(|| win::format_time(&now, None, self.config.show_seconds))
+            .unwrap_or_else(|| "--:--".to_string());
+
+        let date = if self.config.show_date {
+            let custom_date = timefmt::custom_pattern(&self.config.date_format);
+            custom_date
+                .and_then(|p| {
+                    let text = win::format_date(&now, Some(p));
+                    if text.is_none() {
+                        problems.push(format!("date format '{p}'"));
+                    }
+                    text
+                })
+                .or_else(|| win::format_date(&now, None))
+        } else {
+            None
+        };
+
+        let problem = problems.join(", ");
+        if problem != self.logged_format_problem {
+            if !problem.is_empty() {
+                log(&format!(
+                    "format: Windows cannot use the custom {problem}; the regional format is used"
+                ));
+            }
+            self.logged_format_problem = problem;
+        }
+        timefmt::clock_text(&time, date.as_deref())
+    }
+
     /// Draw the current time on all clock windows at their monitor positions.
     fn draw_all(&mut self) {
-        let text = win::time_text();
+        let text = self.clock_text();
         for clock in &self.clocks {
             let monitor = self.monitors.iter().find(|m| m.runtime_key() == clock.key);
             match monitor {
@@ -453,7 +521,11 @@ impl App {
     /// Set the timer to the start of the next minute.
     fn arm_timer(&self) {
         // A small extra time makes sure that the minute has changed.
-        win::set_tick_timer(win::ms_to_next_minute() + 20);
+        let now = win::local_now();
+        let per_second = timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds);
+        win::set_tick_timer(
+            timefmt::ms_to_next_tick(now.second(), now.millisecond(), per_second) + 20,
+        );
     }
 
     /// Write the settings file. Tell the user if this is not possible.
@@ -516,6 +588,27 @@ impl App {
                 separator: false,
             });
         }
+        items.push(separator());
+        items.push(MenuItem {
+            id: MENU_SHOW_DATE,
+            label: "Show date".into(),
+            checked: self.config.show_date,
+            enabled: true,
+            separator: false,
+        });
+        // With a custom time format, the pattern decides about seconds.
+        let custom_time = timefmt::custom_pattern(&self.config.time_format).is_some();
+        items.push(MenuItem {
+            id: MENU_SHOW_SECONDS,
+            label: if custom_time {
+                "Show seconds (set by custom time format)".into()
+            } else {
+                "Show seconds".into()
+            },
+            checked: timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds),
+            enabled: !custom_time,
+            separator: false,
+        });
         items.push(separator());
         items.push(MenuItem {
             id: MENU_FULLSCREEN,

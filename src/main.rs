@@ -17,6 +17,7 @@ mod icon;
 mod logging;
 mod monitors;
 mod render;
+mod timefmt;
 
 #[cfg(windows)]
 mod app;
