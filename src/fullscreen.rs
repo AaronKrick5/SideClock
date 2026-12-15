@@ -30,6 +30,9 @@ pub struct WindowInfo {
     /// windows. Both are also written to the diagnostic log.
     pub style: u32,
     pub ex_style: u32,
+    /// Window handle as a number. Used to put the clock above a full-screen
+    /// window when the hide option is off. 0 in tests.
+    pub hwnd: isize,
 }
 
 /// Window class names of the Windows desktop background.
@@ -40,6 +43,16 @@ const TASKBAR_CLASSES: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
 /// Extended window style of a tool window (WS_EX_TOOLWINDOW).
 const EX_TOOLWINDOW: u32 = 0x0000_0080;
+
+/// Extended window style of an "always on top" window (WS_EX_TOPMOST).
+const EX_TOPMOST: u32 = 0x0000_0008;
+
+/// True if the window is an "always on top" window. Such a full-screen
+/// window can cover the clock, because the clock is also an "always on top"
+/// window and the newest one is in front.
+pub fn is_topmost(window: &WindowInfo) -> bool {
+    window.ex_style & EX_TOPMOST != 0
+}
 
 /// True if the full-screen check looks through this window.
 fn is_ignored(window: &WindowInfo) -> bool {
@@ -128,7 +141,23 @@ mod tests {
             class_name: class_name.into(),
             style: 0,
             ex_style: 0,
+            hwnd: 0,
         }
+    }
+
+    #[test]
+    fn potplayer_full_screen_window_is_topmost() {
+        // Extended styles from the user's log: full screen, then normal window.
+        let full = WindowInfo {
+            ex_style: 0x0004_0018,
+            ..window(MONITOR, false, "PotPlayer64")
+        };
+        let normal = WindowInfo {
+            ex_style: 0x0004_0110,
+            ..window(MONITOR, true, "PotPlayer64")
+        };
+        assert!(is_topmost(&full));
+        assert!(!is_topmost(&normal));
     }
 
     fn tool_window(rect: Rect, class_name: &str) -> WindowInfo {

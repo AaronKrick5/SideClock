@@ -43,19 +43,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE,
-    GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, HICON, ICONINFO, IDC_ARROW, IDYES, IsIconic, IsWindowVisible,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MONITORINFOF_PRIMARY, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV,
+    GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, HICON, HWND_TOPMOST, ICONINFO,
+    IDC_ARROW, IDYES, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, MSG, MessageBoxW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
+    UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -509,6 +510,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> BOOL {
 
 /// Data of one top-level window, before any filter.
 struct RawWindow {
+    hwnd: isize,
     rect: Rect,
     visible: bool,
     iconic: bool,
@@ -555,6 +557,7 @@ fn raw_window(hwnd: HWND) -> Option<RawWindow> {
         let mut class_buffer = [0u16; 128];
         let length = GetClassNameW(hwnd, &mut class_buffer).max(0) as usize;
         Some(RawWindow {
+            hwnd: hwnd.0 as isize,
             rect: Rect {
                 left: r.left,
                 top: r.top,
@@ -628,6 +631,7 @@ pub fn visible_windows() -> Vec<WindowInfo> {
             class_name: w.class_name,
             style: w.style,
             ex_style: w.ex_style,
+            hwnd: w.hwnd,
         })
         .collect()
 }
@@ -1001,6 +1005,36 @@ impl ClockWindow {
         Ok(ClockWindow {
             hwnd: hwnd.0 as isize,
         })
+    }
+
+    /// Put the clock directly in front of the given "always on top" window,
+    /// so that the window does not cover the clock. Windows that are already
+    /// in front of that window (for example a taskbar in view) stay in front
+    /// of the clock. Nothing changes if the clock is already in that place.
+    /// Only for "always on top" target windows: the clock must stay an
+    /// "always on top" window.
+    pub fn place_above(&self, target: isize) {
+        let clock = hwnd_from(self.hwnd);
+        // SAFETY: only reads the window order. A closed window gives an error.
+        let previous = unsafe { GetWindow(hwnd_from(target), GW_HWNDPREV) };
+        let insert_after = match previous {
+            Ok(h) if h == clock => return,
+            Ok(h) if !h.0.is_null() => h,
+            // No window in front of the target: put the clock at the top.
+            _ => HWND_TOPMOST,
+        };
+        // SAFETY: valid window handles. Position and size do not change.
+        let _ = unsafe {
+            SetWindowPos(
+                clock,
+                Some(insert_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
     }
 
     /// Hide the window.
