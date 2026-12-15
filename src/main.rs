@@ -1,6 +1,6 @@
 //! WindowsClock: a clock overlay for Windows 11.
 //!
-//! Build M2: tray icon, and an option to hide the clock for full-screen applications.
+//! Build M4a: settings window (separate process, started with `--settings`).
 
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -17,16 +17,28 @@ mod icon;
 mod logging;
 mod monitors;
 mod render;
+mod settings_ui;
 mod timefmt;
 
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod settings_app;
+#[cfg(windows)]
 mod win;
+
+/// Command-line argument that starts the settings window, not the clock.
+pub const SETTINGS_ARGUMENT: &str = "--settings";
 
 fn main() {
     #[cfg(windows)]
-    app::run();
+    {
+        if std::env::args().skip(1).any(|a| a == SETTINGS_ARGUMENT) {
+            settings_app::run();
+        } else {
+            app::run();
+        }
+    }
 
     #[cfg(not(windows))]
     println!(

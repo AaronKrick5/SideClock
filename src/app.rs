@@ -2,7 +2,7 @@
 //! This module contains no `unsafe` code.
 
 use crate::buildinfo;
-use crate::config::{self, Config, Loaded};
+use crate::config::{self, ClockSettings, Config, Loaded};
 use crate::fullscreen;
 use crate::logging;
 use crate::monitors::{self, Monitor};
@@ -19,6 +19,7 @@ const MENU_FULLSCREEN: usize = 4;
 const MENU_DETAILED_LOG: usize = 5;
 const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
+const MENU_SETTINGS: usize = 8;
 const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
@@ -185,6 +186,14 @@ fn handle_event(event: Event) {
         }
         Event::Menu => show_menu(),
         Event::Select => ask_selection(),
+        Event::SettingsChanged => {
+            with_app(|app| {
+                if app.reload_settings() {
+                    app.rebuild();
+                    app.arm_timer();
+                }
+            });
+        }
     }
 }
 
@@ -205,6 +214,16 @@ fn show_menu() {
             win::quit();
         }
         MENU_SELECT => ask_selection(),
+        MENU_SETTINGS => {
+            log("settings window opened from menu");
+            if let Err(error) = win::open_settings(crate::SETTINGS_ARGUMENT) {
+                log(&format!("settings window: {error}"));
+                win::message_box(
+                    TITLE,
+                    &format!("WindowsClock cannot open the settings.\n\n{error}"),
+                );
+            }
+        }
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
                 let (name, value) = if choice == MENU_SHOW_DATE {
@@ -294,6 +313,45 @@ fn ask_selection() {
 }
 
 impl App {
+    /// Settings (position, alignment) of the clock on this monitor.
+    fn settings_for(&self, monitor: &Monitor) -> ClockSettings {
+        self.config.clock_settings(
+            &monitor.model,
+            &monitor.instance,
+            monitors::count_model(&self.monitors, &monitor.model),
+        )
+    }
+
+    /// Read the settings file again after the settings window saved it.
+    /// Returns true if the settings changed.
+    fn reload_settings(&mut self) -> bool {
+        match Config::read(&self.config_path) {
+            Ok(config) if config == self.config => {
+                log("settings: file read again, no change");
+                false
+            }
+            Ok(config) => {
+                log(&format!(
+                    "settings: changed in settings window: {}",
+                    describe_changes(&self.config, &config)
+                ));
+                self.config = config;
+                // The log line with the monitor list contains the settings.
+                self.logged_layout.clear();
+                for clock in &mut self.clocks {
+                    clock.last_report.clear();
+                }
+                true
+            }
+            Err(error) => {
+                log(&format!(
+                    "settings: file not read again, old settings kept: {error}"
+                ));
+                false
+            }
+        }
+    }
+
     /// True if this connected monitor must show a clock.
     fn is_selected(&self, monitor: &Monitor) -> bool {
         monitor.stable
@@ -311,7 +369,7 @@ impl App {
             .iter()
             .map(|m| {
                 format!(
-                    "[{} | model={} | connector={} | {},{} {}x{} | dpi={} | selected={}]",
+                    "[{} | model={} | connector={} | {},{} {}x{} | dpi={} | selected={} | position: {}]",
                     m.name,
                     if m.stable {
                         m.model.as_str()
@@ -324,7 +382,8 @@ impl App {
                     m.rect.width(),
                     m.rect.height(),
                     m.dpi,
-                    self.is_selected(m)
+                    self.is_selected(m),
+                    describe_settings(&self.settings_for(m))
                 )
             })
             .collect::<Vec<_>>()
@@ -409,7 +468,12 @@ impl App {
             let Some(monitor) = self.monitors.iter().find(|m| m.runtime_key() == clock.key) else {
                 continue;
             };
-            let point = win::clock_point(monitor.rect, monitor.dpi);
+            let settings = self.config.clock_settings(
+                &monitor.model,
+                &monitor.instance,
+                monitors::count_model(&self.monitors, &monitor.model),
+            );
+            let point = win::clock_point(monitor.rect, monitor.dpi, &settings);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = hide_option && found.is_some();
             // Detailed log (menu option, off at each start): write the windows
@@ -544,7 +608,12 @@ impl App {
             match monitor {
                 Some(_) if clock.hidden_for_fullscreen => clock.window.hide(),
                 Some(monitor) => {
-                    if let Err(error) = clock.window.draw(&text, monitor.rect, monitor.dpi) {
+                    let settings = self.settings_for(monitor);
+                    if let Err(error) =
+                        clock
+                            .window
+                            .draw(&text, monitor.rect, monitor.dpi, &settings)
+                    {
                         clock.window.hide();
                         log(&format!("draw failed on {}: {error}", monitor.name));
                     } else if let Some(target) = clock.keep_above {
@@ -666,6 +735,13 @@ impl App {
             separator: false,
         });
         items.push(MenuItem {
+            id: MENU_SETTINGS,
+            label: "Settings...".into(),
+            checked: false,
+            enabled: true,
+            separator: false,
+        });
+        items.push(MenuItem {
             id: MENU_SELECT,
             label: "Ask for each monitor...".into(),
             checked: false,
@@ -682,6 +758,58 @@ impl App {
         });
         items
     }
+}
+
+/// Short text for the log: which settings changed.
+fn describe_changes(old: &Config, new: &Config) -> String {
+    let mut parts = Vec::new();
+    if old.defaults != new.defaults {
+        parts.push(format!(
+            "default settings = {}",
+            describe_settings(&new.defaults)
+        ));
+    }
+    for m in &new.monitors {
+        let before = old
+            .monitors
+            .iter()
+            .find(|o| o.model == m.model && o.instance == m.instance);
+        if before.map(|b| b.enabled) != Some(m.enabled) {
+            parts.push(format!("show clock on {} = {}", m.name, m.enabled));
+        }
+        if before.map(|b| &b.custom) != Some(&m.custom) {
+            match &m.custom {
+                Some(c) => parts.push(format!(
+                    "{} own settings = {}",
+                    m.name,
+                    describe_settings(c)
+                )),
+                None => parts.push(format!("{} uses default settings", m.name)),
+            }
+        }
+    }
+    if old.show_date != new.show_date {
+        parts.push(format!("show date = {}", new.show_date));
+    }
+    if old.show_seconds != new.show_seconds {
+        parts.push(format!("show seconds = {}", new.show_seconds));
+    }
+    if old.hide_on_fullscreen != new.hide_on_fullscreen {
+        parts.push(format!("hide for full-screen = {}", new.hide_on_fullscreen));
+    }
+    if parts.is_empty() {
+        "other".into()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn describe_settings(s: &ClockSettings) -> String {
+    format!(
+        "{:?} {:?}, offset x={} y={}, text {:?}",
+        s.vertical, s.horizontal, s.offset_x, s.offset_y, s.text_align
+    )
+    .to_lowercase()
 }
 
 fn separator() -> MenuItem {

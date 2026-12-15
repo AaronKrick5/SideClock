@@ -1,0 +1,226 @@
+//! Settings window process (FR-26), build M4a.
+//!
+//! The clock program starts this program again with `--settings`. The
+//! settings window is a separate process, so the clock program does not
+//! load the window frame and stays small (NFR-1). The window:
+//! - saves each change at once (about 150 ms after the last change),
+//! - then tells the clock program to read the settings file again,
+//! - reads the file again when the clock program changes it (clock menu).
+
+use crate::config::{self, Config};
+use crate::icon;
+use crate::logging;
+use crate::monitors;
+use crate::settings_ui::{MonitorEntry, SettingsState};
+use crate::win;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Time from the last change to the save. Dragging a value saves once at the end.
+const SAVE_DELAY: Duration = Duration::from_millis(150);
+/// How often the window checks if the clock program changed the settings file.
+const FILE_CHECK: Duration = Duration::from_secs(1);
+
+/// Fonts that the window uses, in order. They come with Windows.
+const FONT_FILES: [&str; 2] = ["segoeui.ttf", "arial.ttf"];
+
+fn log(text: &str) {
+    logging::log(&win::timestamp(), &format!("settings window: {text}"));
+}
+
+pub fn run() {
+    logging::init_shared(config::data_dir().join("windowsclock.log"));
+    if win::focus_settings_window() {
+        // A settings window is already open. It is now in front.
+        return;
+    }
+    log(&format!("open, {}", crate::buildinfo::summary()));
+
+    let Some(font) = load_font() else {
+        log("no system font found");
+        win::message_box(
+            win::SETTINGS_TITLE,
+            "The settings window cannot open: the Windows font Segoe UI is not found.",
+        );
+        return;
+    };
+
+    let path = config::settings_path();
+    let config = read_config(&path);
+
+    let size = 32;
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(win::SETTINGS_TITLE)
+            .with_inner_size([600.0, 480.0])
+            .with_min_inner_size([480.0, 360.0])
+            .with_icon(egui::IconData {
+                rgba: icon::clock_icon_rgba(size),
+                width: size as u32,
+                height: size as u32,
+            }),
+        centered: true,
+        ..Default::default()
+    };
+
+    let result = eframe::run_native(
+        win::SETTINGS_TITLE,
+        options,
+        Box::new(move |cc| {
+            set_font(&cc.egui_ctx, font);
+            // The monitor list is read after the window frame started, so
+            // that the sizes are in real pixels (per-monitor scaling is on).
+            let monitors = monitor_entries();
+            let modified = modified_time(&path);
+            Ok(Box::new(SettingsApp {
+                state: SettingsState::new(config, monitors),
+                path,
+                changed_at: None,
+                file_time: modified,
+                last_file_check: Instant::now(),
+            }))
+        }),
+    );
+    match result {
+        Ok(()) => log("closed"),
+        Err(error) => {
+            log(&format!("cannot open: {error}"));
+            win::message_box(
+                win::SETTINGS_TITLE,
+                &format!("The settings window cannot open.\n\n{error}"),
+            );
+        }
+    }
+}
+
+/// Read the settings file. A missing or damaged file gives default settings
+/// (the clock program renames a damaged file at its start).
+fn read_config(path: &PathBuf) -> Config {
+    match Config::read(path) {
+        Ok(config) => config,
+        Err(error) => {
+            log(&format!(
+                "settings file not read, default settings shown: {error}"
+            ));
+            Config::default()
+        }
+    }
+}
+
+fn modified_time(path: &PathBuf) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn load_font() -> Option<Vec<u8>> {
+    let windir =
+        std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+    FONT_FILES
+        .iter()
+        .find_map(|name| std::fs::read(windir.join("Fonts").join(name)).ok())
+}
+
+fn set_font(ctx: &egui::Context, bytes: Vec<u8>) {
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts
+        .font_data
+        .insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.insert(family, vec!["system".into()]);
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn monitor_entries() -> Vec<MonitorEntry> {
+    let list = monitors::combine(&win::raw_monitors(), &win::display_targets());
+    list.iter()
+        .map(|m| MonitorEntry {
+            label: m.label(),
+            model: m.model.clone(),
+            instance: m.instance.clone(),
+            name: m.name.clone(),
+            same_model: monitors::count_model(&list, &m.model),
+            stable: m.stable,
+        })
+        .collect()
+}
+
+struct SettingsApp {
+    state: SettingsState,
+    path: PathBuf,
+    /// Time of the first change that is not saved yet.
+    changed_at: Option<Instant>,
+    /// Modification time of the settings file after the last read or save.
+    file_time: Option<SystemTime>,
+    last_file_check: Instant,
+}
+
+impl SettingsApp {
+    fn save(&mut self) {
+        self.changed_at = None;
+        match self.state.config.save(&self.path) {
+            Ok(()) => {
+                self.file_time = modified_time(&self.path);
+                if win::notify_settings_changed() {
+                    log("saved, clock program told");
+                } else {
+                    log("saved; the clock program does not run");
+                }
+            }
+            Err(error) => {
+                log(&format!("cannot save: {error}"));
+                win::message_box(
+                    win::SETTINGS_TITLE,
+                    &format!("The settings cannot be saved.\n\n{error}"),
+                );
+            }
+        }
+    }
+
+    /// Read the settings file again if another program (the clock menu)
+    /// changed it. Not while a change of this window is waiting to be saved.
+    fn check_file(&mut self) {
+        if self.changed_at.is_some() || self.last_file_check.elapsed() < FILE_CHECK {
+            return;
+        }
+        self.last_file_check = Instant::now();
+        let time = modified_time(&self.path);
+        if time == self.file_time {
+            return;
+        }
+        self.file_time = time;
+        if let Ok(config) = Config::read(&self.path)
+            && config != self.state.config
+        {
+            log("settings file changed outside the window, read again");
+            self.state.replace_config(config);
+        }
+    }
+}
+
+impl eframe::App for SettingsApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.check_file();
+        if self.state.ui(ui) {
+            self.changed_at.get_or_insert_with(Instant::now);
+        }
+        match self.changed_at {
+            Some(at) if at.elapsed() >= SAVE_DELAY => self.save(),
+            Some(at) => ui
+                .ctx()
+                .request_repaint_after(SAVE_DELAY.saturating_sub(at.elapsed())),
+            None => {}
+        }
+        // Wake up again to check the file, also with no input.
+        ui.ctx().request_repaint_after(FILE_CHECK);
+    }
+}
+
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        // The window closed before the save delay ended.
+        if self.changed_at.is_some() {
+            self.save();
+        }
+    }
+}
