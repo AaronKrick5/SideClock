@@ -23,6 +23,12 @@ const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
 const MAX_RETRIES: u32 = 30;
+/// State of the detailed full-screen log at program start. The option is
+/// never saved; the menu can change it until exit.
+/// DEVELOPMENT: on (user decision 2026-12-15).
+/// RELEASE TO-DO: set to false before the public release (user decision
+/// 2026-12-15: off by default for users).
+const DETAILED_LOG_AT_START: bool = true;
 
 /// One clock window and its state.
 struct Clock {
@@ -36,6 +42,9 @@ struct Clock {
     /// "Always on top" full-screen window at the clock position while the
     /// hide option is off. The clock is kept in front of it.
     keep_above: Option<isize>,
+    /// Window class of the full-screen window at the clock position, as last
+    /// written to the log. Tracked with the hide option on and off.
+    detected: Option<String>,
 }
 
 struct App {
@@ -125,7 +134,7 @@ pub fn run() {
             clocks: Vec::new(),
             retries: 0,
             logged_layout: String::new(),
-            detailed_log: false,
+            detailed_log: DETAILED_LOG_AT_START,
             logged_format_problem: String::new(),
         });
     });
@@ -360,6 +369,7 @@ impl App {
                         hidden_for_fullscreen: false,
                         last_report: String::new(),
                         keep_above: None,
+                        detected: None,
                     }),
                     Err(error) => log(&format!("cannot create clock window: {error}")),
                 }
@@ -396,7 +406,7 @@ impl App {
             // at the clock position when they change.
             if self.detailed_log {
                 let report = format!(
-                    "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
+                    "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide option={}, hide={}, windows below: {} | {} | {}",
                     monitor.name,
                     monitor.rect.left,
                     monitor.rect.top,
@@ -404,6 +414,7 @@ impl App {
                     monitor.rect.bottom,
                     point.0,
                     point.1,
+                    if hide_option { "on" } else { "off" },
                     hide,
                     fullscreen::describe_below(&windows, point, 3),
                     win::skipped_windows_report(point),
@@ -413,6 +424,23 @@ impl App {
                     log(&report);
                     clock.last_report = report;
                 }
+            }
+            // Detection log, with the hide option on and off, so that every
+            // start and end of a full-screen window is in the log.
+            let detected = found.map(|w| w.class_name.clone());
+            if detected != clock.detected {
+                let option = if hide_option { "on" } else { "off" };
+                match &detected {
+                    Some(class) => log(&format!(
+                        "full-screen: detected on {} (window class {class}, hide option {option})",
+                        monitor.name
+                    )),
+                    None => log(&format!(
+                        "full-screen: ended on {} (hide option {option})",
+                        monitor.name
+                    )),
+                }
+                clock.detected = detected;
             }
             if hide != clock.hidden_for_fullscreen {
                 clock.hidden_for_fullscreen = hide;
