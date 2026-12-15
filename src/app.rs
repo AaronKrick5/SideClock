@@ -6,6 +6,7 @@ use crate::config::{self, Config, Loaded};
 use crate::fullscreen;
 use crate::logging;
 use crate::monitors::{self, Monitor};
+use crate::timefmt;
 use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,10 +17,18 @@ const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
 const MENU_FULLSCREEN: usize = 4;
 const MENU_DETAILED_LOG: usize = 5;
+const MENU_SHOW_DATE: usize = 6;
+const MENU_SHOW_SECONDS: usize = 7;
 const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
 const MAX_RETRIES: u32 = 30;
+/// State of the detailed full-screen log at program start. The option is
+/// never saved; the menu can change it until exit.
+/// DEVELOPMENT: on (user decision 2026-12-15).
+/// RELEASE TO-DO: set to false before the public release (user decision
+/// 2026-12-15: off by default for users).
+const DETAILED_LOG_AT_START: bool = true;
 
 /// One clock window and its state.
 struct Clock {
@@ -33,6 +42,9 @@ struct Clock {
     /// "Always on top" full-screen window at the clock position while the
     /// hide option is off. The clock is kept in front of it.
     keep_above: Option<isize>,
+    /// Window class of the full-screen window at the clock position, as last
+    /// written to the log. Tracked with the hide option on and off.
+    detected: Option<String>,
 }
 
 struct App {
@@ -47,6 +59,9 @@ struct App {
     /// Detailed log of the full-screen check. Always off at program start
     /// and never saved: the user must turn it on in the menu each time.
     detailed_log: bool,
+    /// Last custom format problem written to the log, so that the same
+    /// problem is written only one time.
+    logged_format_problem: String,
 }
 
 thread_local! {
@@ -119,7 +134,8 @@ pub fn run() {
             clocks: Vec::new(),
             retries: 0,
             logged_layout: String::new(),
-            detailed_log: false,
+            detailed_log: DETAILED_LOG_AT_START,
+            logged_format_problem: String::new(),
         });
     });
 
@@ -158,6 +174,15 @@ fn handle_event(event: Event) {
                 }
             });
         }
+        Event::KeepFrontCheck => {
+            with_app(|app| {
+                for clock in &app.clocks {
+                    if let Some(target) = clock.keep_above {
+                        clock.window.place_above(target);
+                    }
+                }
+            });
+        }
         Event::Menu => show_menu(),
         Event::Select => ask_selection(),
     }
@@ -180,6 +205,21 @@ fn show_menu() {
             win::quit();
         }
         MENU_SELECT => ask_selection(),
+        MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
+            with_app(|app| {
+                let (name, value) = if choice == MENU_SHOW_DATE {
+                    app.config.show_date = !app.config.show_date;
+                    ("show date", app.config.show_date)
+                } else {
+                    app.config.show_seconds = !app.config.show_seconds;
+                    ("show seconds", app.config.show_seconds)
+                };
+                log(&format!("option: {name} = {value}"));
+                app.save();
+                app.draw_all();
+                app.arm_timer();
+            });
+        }
         MENU_DETAILED_LOG => {
             with_app(|app| {
                 app.detailed_log = !app.detailed_log;
@@ -338,6 +378,7 @@ impl App {
                         hidden_for_fullscreen: false,
                         last_report: String::new(),
                         keep_above: None,
+                        detected: None,
                     }),
                     Err(error) => log(&format!("cannot create clock window: {error}")),
                 }
@@ -359,6 +400,7 @@ impl App {
     fn update_fullscreen(&mut self) -> bool {
         let mut changed = false;
         if self.clocks.is_empty() {
+            win::set_keep_front_timer(false);
             return false;
         }
         let hide_option = self.config.hide_on_fullscreen;
@@ -374,7 +416,7 @@ impl App {
             // at the clock position when they change.
             if self.detailed_log {
                 let report = format!(
-                    "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
+                    "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide option={}, hide={}, windows below: {} | {} | {}",
                     monitor.name,
                     monitor.rect.left,
                     monitor.rect.top,
@@ -382,6 +424,7 @@ impl App {
                     monitor.rect.bottom,
                     point.0,
                     point.1,
+                    if hide_option { "on" } else { "off" },
                     hide,
                     fullscreen::describe_below(&windows, point, 3),
                     win::skipped_windows_report(point),
@@ -391,6 +434,23 @@ impl App {
                     log(&report);
                     clock.last_report = report;
                 }
+            }
+            // Detection log, with the hide option on and off, so that every
+            // start and end of a full-screen window is in the log.
+            let detected = found.map(|w| w.class_name.clone());
+            if detected != clock.detected {
+                let option = if hide_option { "on" } else { "off" };
+                match &detected {
+                    Some(class) => log(&format!(
+                        "full-screen: detected on {} (window class {class}, hide option {option})",
+                        monitor.name
+                    )),
+                    None => log(&format!(
+                        "full-screen: ended on {} (hide option {option})",
+                        monitor.name
+                    )),
+                }
+                clock.detected = detected;
             }
             if hide != clock.hidden_for_fullscreen {
                 clock.hidden_for_fullscreen = hide;
@@ -424,12 +484,61 @@ impl App {
                 clock.window.place_above(target);
             }
         }
+        // The fast check runs only while a clock must stay in front of an
+        // "always on top" full-screen window.
+        win::set_keep_front_timer(self.clocks.iter().any(|c| c.keep_above.is_some()));
         changed
+    }
+
+    /// The clock text for this moment: time line and, if selected, date line.
+    /// A custom format that Windows cannot use is replaced by the regional
+    /// format, and the problem is written to the log one time.
+    fn clock_text(&mut self) -> String {
+        let now = win::local_now();
+        let mut problems = Vec::new();
+
+        let custom_time = timefmt::custom_pattern(&self.config.time_format);
+        let time = custom_time
+            .and_then(|p| {
+                let text = win::format_time(&now, Some(p), true);
+                if text.is_none() {
+                    problems.push(format!("time format '{p}'"));
+                }
+                text
+            })
+            .or_else(|| win::format_time(&now, None, self.config.show_seconds))
+            .unwrap_or_else(|| "--:--".to_string());
+
+        let date = if self.config.show_date {
+            let custom_date = timefmt::custom_pattern(&self.config.date_format);
+            custom_date
+                .and_then(|p| {
+                    let text = win::format_date(&now, Some(p));
+                    if text.is_none() {
+                        problems.push(format!("date format '{p}'"));
+                    }
+                    text
+                })
+                .or_else(|| win::format_date(&now, None))
+        } else {
+            None
+        };
+
+        let problem = problems.join(", ");
+        if problem != self.logged_format_problem {
+            if !problem.is_empty() {
+                log(&format!(
+                    "format: Windows cannot use the custom {problem}; the regional format is used"
+                ));
+            }
+            self.logged_format_problem = problem;
+        }
+        timefmt::clock_text(&time, date.as_deref())
     }
 
     /// Draw the current time on all clock windows at their monitor positions.
     fn draw_all(&mut self) {
-        let text = win::time_text();
+        let text = self.clock_text();
         for clock in &self.clocks {
             let monitor = self.monitors.iter().find(|m| m.runtime_key() == clock.key);
             match monitor {
@@ -453,7 +562,11 @@ impl App {
     /// Set the timer to the start of the next minute.
     fn arm_timer(&self) {
         // A small extra time makes sure that the minute has changed.
-        win::set_tick_timer(win::ms_to_next_minute() + 20);
+        let now = win::local_now();
+        let per_second = timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds);
+        win::set_tick_timer(
+            timefmt::ms_to_next_tick(now.second(), now.millisecond(), per_second) + 20,
+        );
     }
 
     /// Write the settings file. Tell the user if this is not possible.
@@ -516,6 +629,27 @@ impl App {
                 separator: false,
             });
         }
+        items.push(separator());
+        items.push(MenuItem {
+            id: MENU_SHOW_DATE,
+            label: "Show date".into(),
+            checked: self.config.show_date,
+            enabled: true,
+            separator: false,
+        });
+        // With a custom time format, the pattern decides about seconds.
+        let custom_time = timefmt::custom_pattern(&self.config.time_format).is_some();
+        items.push(MenuItem {
+            id: MENU_SHOW_SECONDS,
+            label: if custom_time {
+                "Show seconds (set by custom time format)".into()
+            } else {
+                "Show seconds".into()
+            },
+            checked: timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds),
+            enabled: !custom_time,
+            separator: false,
+        });
         items.push(separator());
         items.push(MenuItem {
             id: MENU_FULLSCREEN,

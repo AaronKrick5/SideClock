@@ -45,6 +45,21 @@ pub struct Config {
     /// The user can change this option.
     #[serde(default = "default_true")]
     pub hide_on_fullscreen: bool,
+    /// Show the date below the time. Default on (user decision 2026-12-15).
+    #[serde(default = "default_true")]
+    pub show_date: bool,
+    /// Show seconds in the time. Default on (user decision 2026-12-15).
+    /// Not used when `time_format` is set: the pattern decides.
+    #[serde(default = "default_true")]
+    pub show_seconds: bool,
+    /// Custom time format in the Windows pattern style, for example
+    /// `HH:mm:ss`. Empty: the Windows regional format.
+    #[serde(default)]
+    pub time_format: String,
+    /// Custom date format in the Windows pattern style, for example
+    /// `ddd d MMM`. Empty: the Windows short date format.
+    #[serde(default)]
+    pub date_format: String,
     #[serde(default)]
     pub monitors: Vec<MonitorSetting>,
 }
@@ -58,6 +73,10 @@ impl Default for Config {
         Config {
             version: CURRENT_VERSION,
             hide_on_fullscreen: true,
+            show_date: true,
+            show_seconds: true,
+            time_format: String::new(),
+            date_format: String::new(),
             monitors: Vec::new(),
         }
     }
@@ -262,6 +281,29 @@ mod tests {
             std::env::temp_dir().join(format!("windowsclock-test-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
         dir.join("settings.json")
+    }
+
+    #[test]
+    fn file_from_build_m2_gets_new_defaults() {
+        let text = r#"{"version":2,"hide_on_fullscreen":false,"monitors":[]}"#;
+        let c = Config::parse(text).unwrap();
+        assert!(!c.hide_on_fullscreen);
+        assert!(c.show_date);
+        assert!(c.show_seconds);
+        assert_eq!(c.time_format, "");
+        assert_eq!(c.date_format, "");
+    }
+
+    #[test]
+    fn format_settings_are_saved_and_read() {
+        let c = Config {
+            show_date: false,
+            time_format: "HH:mm".into(),
+            date_format: "ddd d MMM".into(),
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(Config::parse(&text).unwrap(), c);
     }
 
     #[test]

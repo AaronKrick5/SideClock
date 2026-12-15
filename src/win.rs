@@ -20,9 +20,13 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME,
+    WPARAM,
 };
-use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+use windows::Win32::Globalization::{
+    DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
+    TIME_NOSECONDS,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
@@ -78,6 +82,9 @@ pub enum Event {
     Select,
     /// Time to check for full-screen applications below the clocks.
     FullscreenCheck,
+    /// Time to check that each clock is still in front of the "always on
+    /// top" full-screen window that it must stay in front of.
+    KeepFrontCheck,
 }
 
 type Handler = fn(Event);
@@ -93,6 +100,11 @@ const TIMER_TICK: usize = 1;
 const TIMER_REBUILD: usize = 2;
 const TIMER_RETRY: usize = 3;
 const TIMER_FULLSCREEN: usize = 4;
+const TIMER_KEEP_FRONT: usize = 5;
+/// Time between the small checks that keep a clock in front of an "always on
+/// top" full-screen window. Short, because some programs (PotPlayer at play
+/// and pause) move their window in front again.
+const KEEP_FRONT_CHECK_MS: u32 = 100;
 /// Time between checks for full-screen applications.
 const FULLSCREEN_CHECK_MS: u32 = 1000;
 /// Time between checks when Windows has no hardware data for a monitor.
@@ -269,6 +281,20 @@ pub fn set_fullscreen_timer(active: bool) {
     }
 }
 
+/// Start or stop the regular `Event::KeepFrontCheck`.
+pub fn set_keep_front_timer(active: bool) {
+    if let Some(hwnd) = controller() {
+        // SAFETY: valid window handle and timer identifier, no callback function.
+        unsafe {
+            if active {
+                SetTimer(Some(hwnd), TIMER_KEEP_FRONT, KEEP_FRONT_CHECK_MS, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_KEEP_FRONT);
+            }
+        }
+    }
+}
+
 /// Ask for an `Event::Select` from the message loop.
 pub fn post_select_request() {
     if let Some(hwnd) = controller() {
@@ -316,6 +342,10 @@ unsafe extern "system" fn controller_proc(
         }
         WM_APP_SELECT => {
             dispatch(Event::Select);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_KEEP_FRONT => {
+            dispatch(Event::KeepFrontCheck);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_FULLSCREEN => {
@@ -782,32 +812,81 @@ pub fn show_menu(items: &[MenuItem]) -> Option<usize> {
 // Time
 // ---------------------------------------------------------------------------
 
-/// Current time as text in the format of the Windows regional settings,
-/// without seconds.
-pub fn time_text() -> String {
-    let mut buffer = [0u16; 80];
-    // SAFETY: null locale = user default, null time = now, null format = regional format.
+/// The local time at one moment. Time and date text are made from the same
+/// moment, so the two lines always agree (also at midnight).
+pub struct LocalTime(SYSTEMTIME);
+
+impl LocalTime {
+    pub fn second(&self) -> u16 {
+        self.0.wSecond
+    }
+    pub fn millisecond(&self) -> u16 {
+        self.0.wMilliseconds
+    }
+}
+
+/// The current local time.
+pub fn local_now() -> LocalTime {
+    // SAFETY: no arguments.
+    LocalTime(unsafe { GetLocalTime() })
+}
+
+fn wide_pattern(pattern: &str) -> Vec<u16> {
+    pattern.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Time text. `pattern` None: the Windows regional format, with or without
+/// seconds. `pattern` Some: a custom Windows pattern (seconds come from the
+/// pattern). None if Windows cannot use the pattern.
+pub fn format_time(now: &LocalTime, pattern: Option<&str>, seconds: bool) -> Option<String> {
+    let mut buffer = [0u16; 256];
+    let wide = pattern.map(wide_pattern);
+    let format = wide.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    let flags = if pattern.is_none() && !seconds {
+        TIME_NOSECONDS
+    } else {
+        TIME_FORMAT_FLAGS(0)
+    };
+    // SAFETY: null locale = user default. `format` is null or points to a
+    // null-terminated string that lives until the call returns.
     let count = unsafe {
         GetTimeFormatEx(
             PCWSTR::null(),
-            TIME_NOSECONDS,
-            None,
-            PCWSTR::null(),
+            flags,
+            Some(&now.0 as *const SYSTEMTIME),
+            format,
             Some(&mut buffer),
         )
     };
-    if count <= 1 {
-        return "--:--".to_string();
-    }
-    String::from_utf16_lossy(&buffer[..(count as usize - 1)])
+    (count > 1).then(|| String::from_utf16_lossy(&buffer[..(count as usize - 1)]))
 }
 
-/// Milliseconds until the next minute starts on the system clock.
-pub fn ms_to_next_minute() -> u32 {
-    // SAFETY: no arguments.
-    let now = unsafe { GetLocalTime() };
-    let elapsed = u32::from(now.wSecond) * 1000 + u32::from(now.wMilliseconds);
-    60_000u32.saturating_sub(elapsed).max(1)
+/// Date text. `pattern` None: the Windows short date format. `pattern` Some:
+/// a custom Windows pattern. None if Windows cannot use the pattern.
+pub fn format_date(now: &LocalTime, pattern: Option<&str>) -> Option<String> {
+    let mut buffer = [0u16; 256];
+    let wide = pattern.map(wide_pattern);
+    let format = wide.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    // A flag and a custom pattern cannot be given together.
+    let flags = if pattern.is_none() {
+        DATE_SHORTDATE
+    } else {
+        ENUM_DATE_FORMATS_FLAGS(0)
+    };
+    // SAFETY: null locale = user default, null calendar = default calendar.
+    // `format` is null or points to a null-terminated string that lives
+    // until the call returns.
+    let count = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            flags,
+            Some(&now.0 as *const SYSTEMTIME),
+            format,
+            Some(&mut buffer),
+            PCWSTR::null(),
+        )
+    };
+    (count > 1).then(|| String::from_utf16_lossy(&buffer[..(count as usize - 1)]))
 }
 
 /// Local date and time for the log file.
@@ -1047,8 +1126,13 @@ impl ClockWindow {
     /// given monitor rectangle. Returns the window rectangle.
     pub fn draw(&self, text: &str, monitor: Rect, dpi: u32) -> Result<Rect, String> {
         let hwnd = hwnd_from(self.hwnd);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
+        // One line of text for each line of the clock (time, then date).
+        let lines: Vec<Vec<u16>> = text
+            .lines()
+            .map(|line| line.encode_utf16().collect::<Vec<u16>>())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.is_empty() {
             return Err("empty text".into());
         }
         let font_height = -geometry::points_to_pixels(FONT_POINTS, dpi);
@@ -1083,10 +1167,15 @@ impl ClockWindow {
             );
             let old_font = SelectObject(dc, HGDIOBJ::from(font));
 
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
-            let width = (size.cx + 2 * pad_x).max(1);
-            let height = (size.cy + 2 * pad_y).max(1);
+            let sizes: Vec<(i32, i32)> = lines
+                .iter()
+                .map(|line| {
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dc, line, &mut size);
+                    (size.cx, size.cy)
+                })
+                .collect();
+            let (width, height, positions) = geometry::layout_lines(&sizes, pad_x, pad_y);
 
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1111,7 +1200,9 @@ impl ClockWindow {
                     // White text on the black (all zero) bitmap.
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, COLORREF(0x00FF_FFFF));
-                    let _ = TextOutW(dc, pad_x, pad_y, &wide);
+                    for (line, &(line_x, line_y)) in lines.iter().zip(&positions) {
+                        let _ = TextOutW(dc, line_x, line_y, line);
+                    }
                     let _ = GdiFlush();
 
                     let pixels = std::slice::from_raw_parts_mut(
