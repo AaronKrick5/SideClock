@@ -82,6 +82,9 @@ pub enum Event {
     Select,
     /// Time to check for full-screen applications below the clocks.
     FullscreenCheck,
+    /// Time to check that each clock is still in front of the "always on
+    /// top" full-screen window that it must stay in front of.
+    KeepFrontCheck,
 }
 
 type Handler = fn(Event);
@@ -97,6 +100,11 @@ const TIMER_TICK: usize = 1;
 const TIMER_REBUILD: usize = 2;
 const TIMER_RETRY: usize = 3;
 const TIMER_FULLSCREEN: usize = 4;
+const TIMER_KEEP_FRONT: usize = 5;
+/// Time between the small checks that keep a clock in front of an "always on
+/// top" full-screen window. Short, because some programs (PotPlayer at play
+/// and pause) move their window in front again.
+const KEEP_FRONT_CHECK_MS: u32 = 100;
 /// Time between checks for full-screen applications.
 const FULLSCREEN_CHECK_MS: u32 = 1000;
 /// Time between checks when Windows has no hardware data for a monitor.
@@ -273,6 +281,20 @@ pub fn set_fullscreen_timer(active: bool) {
     }
 }
 
+/// Start or stop the regular `Event::KeepFrontCheck`.
+pub fn set_keep_front_timer(active: bool) {
+    if let Some(hwnd) = controller() {
+        // SAFETY: valid window handle and timer identifier, no callback function.
+        unsafe {
+            if active {
+                SetTimer(Some(hwnd), TIMER_KEEP_FRONT, KEEP_FRONT_CHECK_MS, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_KEEP_FRONT);
+            }
+        }
+    }
+}
+
 /// Ask for an `Event::Select` from the message loop.
 pub fn post_select_request() {
     if let Some(hwnd) = controller() {
@@ -320,6 +342,10 @@ unsafe extern "system" fn controller_proc(
         }
         WM_APP_SELECT => {
             dispatch(Event::Select);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_KEEP_FRONT => {
+            dispatch(Event::KeepFrontCheck);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_FULLSCREEN => {

@@ -174,6 +174,15 @@ fn handle_event(event: Event) {
                 }
             });
         }
+        Event::KeepFrontCheck => {
+            with_app(|app| {
+                for clock in &app.clocks {
+                    if let Some(target) = clock.keep_above {
+                        clock.window.place_above(target);
+                    }
+                }
+            });
+        }
         Event::Menu => show_menu(),
         Event::Select => ask_selection(),
     }
@@ -391,6 +400,7 @@ impl App {
     fn update_fullscreen(&mut self) -> bool {
         let mut changed = false;
         if self.clocks.is_empty() {
+            win::set_keep_front_timer(false);
             return false;
         }
         let hide_option = self.config.hide_on_fullscreen;
@@ -474,6 +484,9 @@ impl App {
                 clock.window.place_above(target);
             }
         }
+        // The fast check runs only while a clock must stay in front of an
+        // "always on top" full-screen window.
+        win::set_keep_front_timer(self.clocks.iter().any(|c| c.keep_above.is_some()));
         changed
     }
 
