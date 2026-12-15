@@ -351,9 +351,9 @@ impl App {
             let point = win::clock_point(monitor.rect, monitor.dpi);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = found.is_some();
-            // Diagnostic (builds M2b, M2c): write the windows below the clock when they change.
+            // Diagnostic (builds M2b to M2d): write the windows below the clock when they change.
             let report = format!(
-                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {}",
+                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
                 monitor.name,
                 monitor.rect.left,
                 monitor.rect.top,
@@ -363,7 +363,8 @@ impl App {
                 point.1,
                 hide,
                 fullscreen::describe_below(&windows, point, 3),
-                win::skipped_windows_report(point)
+                win::skipped_windows_report(point),
+                win::foreground_report()
             );
             if report != clock.last_report {
                 log(&report);

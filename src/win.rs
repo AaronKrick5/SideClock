@@ -44,18 +44,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE,
-    GWL_STYLE, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, HICON, ICONINFO, IDC_ARROW, IDYES, IsIconic, IsWindowVisible, KillTimer,
-    LoadCursorW, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY,
-    MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, HICON, ICONINFO, IDC_ARROW, IDYES, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MONITORINFOF_PRIMARY, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -531,42 +531,70 @@ fn all_windows() -> Vec<RawWindow> {
         );
     }
 
-    let mut list = Vec::new();
-    for hwnd in handles {
-        // SAFETY: all calls only read data of a window handle. If the window
-        // was closed in the meantime, the calls fail and the window is skipped.
-        unsafe {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
-                continue;
-            }
-            let mut cloaked = 0u32;
-            let cloak_known = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut c_void,
-                size_of::<u32>() as u32,
-            )
-            .is_ok();
-            let mut class_buffer = [0u16; 128];
-            let length = GetClassNameW(hwnd, &mut class_buffer).max(0) as usize;
-            list.push(RawWindow {
-                rect: Rect {
-                    left: r.left,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                },
-                visible: IsWindowVisible(hwnd).as_bool(),
-                iconic: IsIconic(hwnd).as_bool(),
-                cloaked: cloak_known.then_some(cloaked),
-                style: GetWindowLongW(hwnd, GWL_STYLE) as u32,
-                ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
-                class_name: String::from_utf16_lossy(&class_buffer[..length.min(128)]),
-            });
+    handles.into_iter().filter_map(raw_window).collect()
+}
+
+/// Read the data of one top-level window. None if the window is gone or has
+/// no area.
+fn raw_window(hwnd: HWND) -> Option<RawWindow> {
+    // SAFETY: all calls only read data of a window handle. If the window
+    // was closed in the meantime, the calls fail and the window is skipped.
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() || r.right <= r.left || r.bottom <= r.top {
+            return None;
         }
+        let mut cloaked = 0u32;
+        let cloak_known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok();
+        let mut class_buffer = [0u16; 128];
+        let length = GetClassNameW(hwnd, &mut class_buffer).max(0) as usize;
+        Some(RawWindow {
+            rect: Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            visible: IsWindowVisible(hwnd).as_bool(),
+            iconic: IsIconic(hwnd).as_bool(),
+            cloaked: cloak_known.then_some(cloaked),
+            style: GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            ex_style: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+            class_name: String::from_utf16_lossy(&class_buffer[..length.min(128)]),
+        })
     }
-    list
+}
+
+/// Diagnostic text (build M2d): the window that has the keyboard focus, with
+/// its rectangle and state.
+pub fn foreground_report() -> String {
+    // SAFETY: no arguments. The result can be a null handle.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return "foreground: none".to_string();
+    }
+    match raw_window(hwnd) {
+        None => "foreground: (no area)".to_string(),
+        Some(w) => format!(
+            "foreground: [{} ({},{})-({},{}) visible={} minimized={} cloak={:?} style={:08X} exstyle={:08X}]",
+            w.class_name,
+            w.rect.left,
+            w.rect.top,
+            w.rect.right,
+            w.rect.bottom,
+            w.visible,
+            w.iconic,
+            w.cloaked,
+            w.style,
+            w.ex_style
+        ),
+    }
 }
 
 /// Reason why a window is not used by the full-screen check, or None if it is used.
