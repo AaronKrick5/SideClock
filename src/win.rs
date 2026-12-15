@@ -4,6 +4,7 @@
 //! Only documented Windows interfaces are used. No code is injected into
 //! other programs and the taskbar is not changed.
 
+use crate::config::ClockSettings;
 use crate::fullscreen::WindowInfo;
 use crate::geometry::{self, Rect};
 use crate::icon;
@@ -54,8 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED,
     MF_GRAYED, MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, MSG, MessageBoxW,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_NONOTIFY,
+    RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
     UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -85,6 +86,8 @@ pub enum Event {
     /// Time to check that each clock is still in front of the "always on
     /// top" full-screen window that it must stay in front of.
     KeepFrontCheck,
+    /// The settings window saved changed settings. Read the settings file again.
+    SettingsChanged,
 }
 
 type Handler = fn(Event);
@@ -116,6 +119,7 @@ const WM_APP_MENU: u32 = WM_APP + 1;
 const WM_APP_SELECT: u32 = WM_APP + 2;
 const WM_APP_REBUILD: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 4;
+const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 5;
 
 /// Identifier of the tray icon of this program.
 const TRAY_ICON_ID: u32 = 1;
@@ -154,6 +158,59 @@ pub fn notify_existing_instance() -> bool {
         }
         _ => false,
     }
+}
+
+/// Tell the running clock program that the settings file changed.
+/// Returns false if no clock program runs.
+pub fn notify_settings_changed() -> bool {
+    // SAFETY: the class name is a valid static string. The window name is null.
+    let found = unsafe { FindWindowW(CONTROLLER_CLASS, PCWSTR::null()) };
+    match found {
+        Ok(hwnd) if !hwnd.0.is_null() => {
+            // SAFETY: posting a message with no pointers to a window handle is safe.
+            unsafe { PostMessageW(Some(hwnd), WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0)) }
+                .is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Title of the settings window. Also used to find an open settings window.
+pub const SETTINGS_TITLE: &str = "WindowsClock settings";
+
+/// If the settings window is open, bring it to the front. Returns true if
+/// it was found.
+pub fn focus_settings_window() -> bool {
+    let title = HSTRING::from(SETTINGS_TITLE);
+    // SAFETY: the window name is a valid string that lives until the call returns.
+    let found = unsafe { FindWindowW(PCWSTR::null(), &title) };
+    match found {
+        Ok(hwnd) if !hwnd.0.is_null() => {
+            // SAFETY: valid window handle. The calls have no pointer arguments.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Open the settings window: bring an open one to the front, or start this
+/// program again with the settings argument.
+pub fn open_settings(argument: &str) -> Result<(), String> {
+    if focus_settings_window() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find program file: {e}"))?;
+    std::process::Command::new(exe)
+        .arg(argument)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start settings window: {e}"))
 }
 
 /// Prepare the process and create the hidden controller window.
@@ -342,6 +399,10 @@ unsafe extern "system" fn controller_proc(
         }
         WM_APP_SELECT => {
             dispatch(Event::Select);
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CHANGED => {
+            dispatch(Event::SettingsChanged);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_KEEP_FRONT => {
@@ -1035,8 +1096,6 @@ pub fn display_targets() -> Vec<DisplayTarget> {
 
 /// Font size of the clock text in points.
 const FONT_POINTS: i32 = 12;
-/// Distance between the clock and the monitor edges, in units of 1/96 inch.
-const MARGIN: i32 = 10;
 /// Space between the text and the edge of the clock window, in units of 1/96 inch.
 const PADDING_X: i32 = 10;
 const PADDING_Y: i32 = 4;
@@ -1045,9 +1104,15 @@ const BACKGROUND_ALPHA: u8 = 170;
 
 /// A point that is always inside the clock window of the given monitor.
 /// Used to find the window that is below the clock.
-pub fn clock_point(monitor: Rect, dpi: u32) -> (i32, i32) {
-    let inset = geometry::scale(MARGIN + PADDING_Y, dpi);
-    (monitor.right - inset, monitor.bottom - inset)
+pub fn clock_point(monitor: Rect, dpi: u32, settings: &ClockSettings) -> (i32, i32) {
+    geometry::anchor_point(
+        monitor,
+        settings.vertical,
+        settings.horizontal,
+        geometry::scale(settings.offset_x, dpi),
+        geometry::scale(settings.offset_y, dpi),
+        geometry::scale(PADDING_Y, dpi),
+    )
 }
 
 /// One clock window. The window is destroyed when this value is dropped.
@@ -1122,9 +1187,15 @@ impl ClockWindow {
         let _ = unsafe { ShowWindow(hwnd_from(self.hwnd), SW_HIDE) };
     }
 
-    /// Draw the text and put the window in the bottom-right corner of the
+    /// Draw the text and put the window at the selected position on the
     /// given monitor rectangle. Returns the window rectangle.
-    pub fn draw(&self, text: &str, monitor: Rect, dpi: u32) -> Result<Rect, String> {
+    pub fn draw(
+        &self,
+        text: &str,
+        monitor: Rect,
+        dpi: u32,
+        settings: &ClockSettings,
+    ) -> Result<Rect, String> {
         let hwnd = hwnd_from(self.hwnd);
         // One line of text for each line of the clock (time, then date).
         let lines: Vec<Vec<u16>> = text
@@ -1138,7 +1209,8 @@ impl ClockWindow {
         let font_height = -geometry::points_to_pixels(FONT_POINTS, dpi);
         let pad_x = geometry::scale(PADDING_X, dpi);
         let pad_y = geometry::scale(PADDING_Y, dpi);
-        let margin = geometry::scale(MARGIN, dpi);
+        let offset_x = geometry::scale(settings.offset_x, dpi);
+        let offset_y = geometry::scale(settings.offset_y, dpi);
 
         // SAFETY: every GDI object that is created here is released before
         // the block ends. The pixel slice is only used while the bitmap exists.
@@ -1175,7 +1247,8 @@ impl ClockWindow {
                     (size.cx, size.cy)
                 })
                 .collect();
-            let (width, height, positions) = geometry::layout_lines(&sizes, pad_x, pad_y);
+            let (width, height, positions) =
+                geometry::layout_lines(&sizes, pad_x, pad_y, settings.text_align);
 
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -1211,7 +1284,15 @@ impl ClockWindow {
                     );
                     render::compose_white_text(pixels, BACKGROUND_ALPHA);
 
-                    let (x, y) = geometry::bottom_right(monitor, width, height, margin);
+                    let (x, y) = geometry::place(
+                        monitor,
+                        width,
+                        height,
+                        settings.vertical,
+                        settings.horizontal,
+                        offset_x,
+                        offset_y,
+                    );
                     let position = POINT { x, y };
                     let window_size = SIZE {
                         cx: width,

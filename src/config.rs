@@ -24,6 +24,78 @@ use std::path::{Path, PathBuf};
 /// Version 2: model code and connector part.
 pub const CURRENT_VERSION: u32 = 2;
 
+/// Vertical edge of the monitor where the clock stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerticalEdge {
+    Top,
+    #[default]
+    Bottom,
+}
+
+/// Horizontal position of the clock on the monitor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HorizontalPosition {
+    Left,
+    Center,
+    #[default]
+    Right,
+}
+
+/// Alignment of the time and date lines in the clock box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Largest offset from a monitor edge, in pixels at 100 % scaling.
+pub const MAX_OFFSET: i32 = 2000;
+
+/// Settings of one clock: the default settings, or the own settings of one
+/// monitor (FR-23). Build M4a: position and text alignment. Fields that a
+/// file does not have get their default value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClockSettings {
+    pub vertical: VerticalEdge,
+    pub horizontal: HorizontalPosition,
+    /// Distance from the left or right monitor edge, in pixels at 100 %
+    /// scaling. Not used when the clock is centered.
+    pub offset_x: i32,
+    /// Distance from the top or bottom monitor edge, in pixels at 100 % scaling.
+    pub offset_y: i32,
+    pub text_align: TextAlign,
+}
+
+impl Default for ClockSettings {
+    fn default() -> Self {
+        ClockSettings {
+            vertical: VerticalEdge::Bottom,
+            horizontal: HorizontalPosition::Right,
+            offset_x: 10,
+            offset_y: 10,
+            text_align: TextAlign::Center,
+        }
+    }
+}
+
+impl ClockSettings {
+    /// The same settings with offsets limited to the allowed range, so that
+    /// a hand-edited file cannot move the clock off the monitor.
+    pub fn limited(&self) -> ClockSettings {
+        ClockSettings {
+            offset_x: self.offset_x.clamp(0, MAX_OFFSET),
+            offset_y: self.offset_y.clamp(0, MAX_OFFSET),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSetting {
     /// Model code of the monitor, lower case.
@@ -36,6 +108,9 @@ pub struct MonitorSetting {
     /// Last known name of the monitor. Only for the user who reads the file.
     #[serde(default)]
     pub name: String,
+    /// Own settings of this monitor. None: the monitor uses the default settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<ClockSettings>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +135,9 @@ pub struct Config {
     /// `ddd d MMM`. Empty: the Windows short date format.
     #[serde(default)]
     pub date_format: String,
+    /// Default settings for all clocks (FR-23). A monitor can have its own.
+    #[serde(default)]
+    pub defaults: ClockSettings,
     #[serde(default)]
     pub monitors: Vec<MonitorSetting>,
 }
@@ -77,6 +155,7 @@ impl Default for Config {
             show_seconds: true,
             time_format: String::new(),
             date_format: String::new(),
+            defaults: ClockSettings::default(),
             monitors: Vec::new(),
         }
     }
@@ -116,6 +195,7 @@ impl From<ConfigV1> for Config {
                         instance,
                         enabled: setting.enabled,
                         name: setting.name,
+                        custom: None,
                     });
                 }
             }
@@ -194,13 +274,16 @@ impl Config {
         if model.is_empty() {
             return false;
         }
+        let found = self.find(model, instance, connected_same_model);
         let new = MonitorSetting {
             model: model.to_string(),
             instance: instance.to_string(),
             enabled,
             name: name.to_string(),
+            // The own settings of the monitor stay.
+            custom: found.and_then(|i| self.monitors[i].custom.clone()),
         };
-        match self.find(model, instance, connected_same_model) {
+        match found {
             Some(i) => {
                 let changed = self.monitors[i] != new;
                 self.monitors[i] = new;
@@ -208,6 +291,63 @@ impl Config {
             }
             None => {
                 self.monitors.push(new);
+                true
+            }
+        }
+    }
+
+    /// The settings that the clock on this monitor uses: its own settings, or
+    /// the default settings.
+    pub fn clock_settings(
+        &self,
+        model: &str,
+        instance: &str,
+        connected_same_model: usize,
+    ) -> ClockSettings {
+        self.custom_settings(model, instance, connected_same_model)
+            .unwrap_or(&self.defaults)
+            .limited()
+    }
+
+    /// The own settings of this monitor, if it has them.
+    pub fn custom_settings(
+        &self,
+        model: &str,
+        instance: &str,
+        connected_same_model: usize,
+    ) -> Option<&ClockSettings> {
+        self.find(model, instance, connected_same_model)
+            .and_then(|i| self.monitors[i].custom.as_ref())
+    }
+
+    /// Give a monitor its own settings (Some), or let it use the default
+    /// settings again (None). A monitor that is not in the file is added with
+    /// no clock. Returns true if the settings changed.
+    pub fn set_custom(
+        &mut self,
+        model: &str,
+        instance: &str,
+        name: &str,
+        connected_same_model: usize,
+        custom: Option<ClockSettings>,
+    ) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        match self.find(model, instance, connected_same_model) {
+            Some(i) => {
+                let changed = self.monitors[i].custom != custom;
+                self.monitors[i].custom = custom;
+                changed
+            }
+            None => {
+                self.monitors.push(MonitorSetting {
+                    model: model.to_string(),
+                    instance: instance.to_string(),
+                    enabled: false,
+                    name: name.to_string(),
+                    custom,
+                });
                 true
             }
         }
@@ -229,6 +369,13 @@ impl Config {
                 .map_err(|e| format!("cannot understand file: {e}")),
             newer => Err(format!("file version {newer} is newer than this program")),
         }
+    }
+
+    /// Read the settings file again after the settings window changed it.
+    /// Unlike `load`, a file that cannot be used is not renamed.
+    pub fn read(path: &Path) -> Result<Config, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("cannot read file: {e}"))?;
+        Config::parse(&text)
     }
 
     /// Read the settings file.
@@ -304,6 +451,59 @@ mod tests {
         };
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn file_from_build_m3_gets_default_position() {
+        let text = r#"{"version":2,"monitors":[{"model":"gsm7727","instance":"a","enabled":true,"name":"LG"}]}"#;
+        let c = Config::parse(text).unwrap();
+        assert_eq!(c.defaults, ClockSettings::default());
+        assert_eq!(
+            c.clock_settings("gsm7727", "a", 1),
+            ClockSettings::default()
+        );
+    }
+
+    #[test]
+    fn monitor_with_own_settings() {
+        let mut c = Config::default();
+        c.set_enabled("gsm7727", "a", "LG", 1, true);
+        let own = ClockSettings {
+            horizontal: HorizontalPosition::Left,
+            text_align: TextAlign::Right,
+            ..ClockSettings::default()
+        };
+        assert!(c.set_custom("gsm7727", "a", "LG", 1, Some(own.clone())));
+        assert_eq!(c.clock_settings("gsm7727", "a", 1), own);
+        // A selection change keeps the own settings.
+        c.set_enabled("gsm7727", "a", "LG", 1, false);
+        assert_eq!(c.custom_settings("gsm7727", "a", 1), Some(&own));
+        // Back to the default settings.
+        assert!(c.set_custom("gsm7727", "a", "LG", 1, None));
+        assert_eq!(c.clock_settings("gsm7727", "a", 1), c.defaults);
+        // Own settings for a monitor that is not in the file: added with no clock.
+        assert!(c.set_custom("dela246", "b", "Dell", 1, Some(own)));
+        assert!(!c.is_enabled("dela246", "b", 1));
+    }
+
+    #[test]
+    fn position_settings_round_trip_and_limits() {
+        let c = Config {
+            defaults: ClockSettings {
+                vertical: VerticalEdge::Top,
+                horizontal: HorizontalPosition::Center,
+                offset_x: -5,
+                offset_y: 99_999,
+                text_align: TextAlign::Left,
+            },
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains(r#""vertical":"top""#));
+        assert!(text.contains(r#""horizontal":"center""#));
+        assert_eq!(Config::parse(&text).unwrap(), c);
+        let used = c.clock_settings("x", "y", 1);
+        assert_eq!((used.offset_x, used.offset_y), (0, MAX_OFFSET));
     }
 
     #[test]

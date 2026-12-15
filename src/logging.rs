@@ -22,6 +22,13 @@ pub fn init(path: PathBuf) {
     let _ = LOG_PATH.set(path);
 }
 
+/// Set the log file without the size check. For the settings window: the
+/// clock program owns the size check, and two programs must not rename the
+/// same file.
+pub fn init_shared(path: PathBuf) {
+    let _ = LOG_PATH.set(path);
+}
+
 /// Write one line. Errors are ignored: a log problem must not stop the clock.
 pub fn log(timestamp: &str, text: &str) {
     let Some(path) = LOG_PATH.get() else { return };

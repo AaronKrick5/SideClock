@@ -68,6 +68,25 @@ pub fn clock_icon(size: usize) -> Vec<u32> {
     pixels
 }
 
+/// Icon pixels for the settings window: bytes red, green, blue, alpha, not
+/// premultiplied, first row at the top.
+pub fn clock_icon_rgba(size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size * size * 4);
+    for p in clock_icon(size) {
+        let a = p >> 24;
+        let straight = |c: u32| {
+            (c * 255 + a / 2)
+                .checked_div(a)
+                .map_or(0, |v| v.min(255) as u8)
+        };
+        bytes.push(straight((p >> 16) & 0xFF));
+        bytes.push(straight((p >> 8) & 0xFF));
+        bytes.push(straight(p & 0xFF));
+        bytes.push(a as u8);
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +113,17 @@ mod tests {
             let a = p >> 24;
             assert!((p & 0xFF) <= a && ((p >> 8) & 0xFF) <= a && ((p >> 16) & 0xFF) <= a);
         }
+    }
+
+    #[test]
+    fn rgba_icon_has_straight_colors() {
+        let size = 32;
+        let bytes = clock_icon_rgba(size);
+        assert_eq!(bytes.len(), size * size * 4);
+        // Center: white hand, fully opaque.
+        let c = ((size / 2) * size + size / 2) * 4;
+        assert_eq!(&bytes[c..c + 4], &[255, 255, 255, 255]);
+        // Corner: transparent.
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
     }
 }
