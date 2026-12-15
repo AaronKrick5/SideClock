@@ -6,7 +6,7 @@ use crate::config::{self, ClockSettings, Config, Loaded};
 use crate::fullscreen;
 use crate::logging;
 use crate::monitors::{self, Monitor};
-use crate::timefmt;
+use crate::timefmt::{self, PatternKind};
 use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -566,7 +566,7 @@ impl App {
         if problem != self.logged_format_problem {
             if !problem.is_empty() {
                 log(&format!(
-                    "format: Windows cannot use the custom {problem}; the regional format is used"
+                    "format: custom {problem}; the regional format is used"
                 ));
             }
             self.logged_format_problem = problem;
@@ -681,7 +681,7 @@ impl App {
             separator: false,
         });
         // With a custom time format, the pattern decides about seconds.
-        let custom_time = timefmt::custom_pattern(&self.config.time_format).is_some();
+        let custom_time = timefmt::used_time_pattern(&self.config.time_format).is_some();
         items.push(MenuItem {
             id: MENU_SHOW_SECONDS,
             label: if custom_time {
@@ -751,9 +751,13 @@ pub fn make_clock_text(config: &Config) -> ClockText {
 
     let time = timefmt::custom_pattern(&config.time_format)
         .and_then(|p| {
+            if let Some(reason) = timefmt::pattern_problem(p, PatternKind::Time) {
+                time_problem = Some(format!("time format '{p}': {reason}"));
+                return None;
+            }
             let text = win::format_time(&now, Some(p), true);
             if text.is_none() {
-                time_problem = Some(format!("time format '{p}'"));
+                time_problem = Some(format!("time format '{p}': Windows cannot use it"));
             }
             text
         })
@@ -763,9 +767,13 @@ pub fn make_clock_text(config: &Config) -> ClockText {
     let date = if config.show_date {
         timefmt::custom_pattern(&config.date_format)
             .and_then(|p| {
+                if let Some(reason) = timefmt::pattern_problem(p, PatternKind::Date) {
+                    date_problem = Some(format!("date format '{p}': {reason}"));
+                    return None;
+                }
                 let text = win::format_date(&now, Some(p));
                 if text.is_none() {
-                    date_problem = Some(format!("date format '{p}'"));
+                    date_problem = Some(format!("date format '{p}': Windows cannot use it"));
                 }
                 text
             })

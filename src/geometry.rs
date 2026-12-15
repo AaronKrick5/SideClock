@@ -90,6 +90,59 @@ pub fn anchor_point(
     )
 }
 
+/// One piece of a clock text line: a single digit 0-9, or other text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Piece {
+    Digit(char),
+    Text(String),
+}
+
+/// Split a line into digits and the text between them. Each digit gets a
+/// cell of the same width, so a changing digit (1 to 2) does not move the
+/// other text (M4b test, 2026-12-15). Text between digits is drawn as one
+/// piece, so letters keep their normal spacing and shaping.
+pub fn split_digits(line: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut text = String::new();
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            if !text.is_empty() {
+                pieces.push(Piece::Text(std::mem::take(&mut text)));
+            }
+            pieces.push(Piece::Digit(c));
+        } else {
+            text.push(c);
+        }
+    }
+    if !text.is_empty() {
+        pieces.push(Piece::Text(text));
+    }
+    pieces
+}
+
+/// Positions of the pieces of one line. `widths` is the measured width of
+/// each piece; `digit_cell` is the width of the widest digit of the font.
+/// A digit is centered in its cell. Returns the line width and the x
+/// position of each piece.
+pub fn piece_layout(pieces: &[Piece], widths: &[i32], digit_cell: i32) -> (i32, Vec<i32>) {
+    let mut x = 0;
+    let mut positions = Vec::with_capacity(pieces.len());
+    for (piece, &w) in pieces.iter().zip(widths) {
+        match piece {
+            Piece::Digit(_) => {
+                let cell = digit_cell.max(w);
+                positions.push(x + (cell - w) / 2);
+                x += cell;
+            }
+            Piece::Text(_) => {
+                positions.push(x);
+                x += w;
+            }
+        }
+    }
+    (x, positions)
+}
+
 /// Layout of text lines in the clock window. Each line is aligned in the box
 /// as selected (FR-21a; default center, so a time that is narrower than the
 /// date stands in the middle above it). Input: size (width, height) of each
@@ -152,6 +205,39 @@ mod tests {
         assert_eq!(scale(12, 192), 24);
         assert_eq!(points_to_pixels(12, 96), 16);
         assert_eq!(points_to_pixels(9, 144), 18);
+    }
+
+    #[test]
+    fn digits_and_text_are_split() {
+        assert_eq!(
+            split_digits("12:05 PM"),
+            vec![
+                Piece::Digit('1'),
+                Piece::Digit('2'),
+                Piece::Text(":".into()),
+                Piece::Digit('0'),
+                Piece::Digit('5'),
+                Piece::Text(" PM".into()),
+            ]
+        );
+        assert_eq!(split_digits("Tue"), vec![Piece::Text("Tue".into())]);
+        assert!(split_digits("").is_empty());
+    }
+
+    #[test]
+    fn line_width_does_not_change_with_digits() {
+        // Narrow "1" (4 px) and wide "8" (9 px), digit cell 9 px, ":" 3 px.
+        let a = split_digits("11:11");
+        let b = split_digits("18:58");
+        let (wa, pa) = piece_layout(&a, &[4, 4, 3, 4, 4], 9);
+        let (wb, pb) = piece_layout(&b, &[4, 9, 3, 9, 9], 9);
+        assert_eq!(wa, 39);
+        assert_eq!(wa, wb);
+        // The colon is at the same place in both.
+        assert_eq!(pa[2], pb[2]);
+        // A narrow digit is centered in its cell.
+        assert_eq!(pa[0], 2);
+        assert_eq!(pb[1], 9);
     }
 
     #[test]

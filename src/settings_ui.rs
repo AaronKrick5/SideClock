@@ -19,10 +19,10 @@ use egui::Ui;
 pub struct FormatPreview {
     /// The text as the clock shows it (time, then date on a second line).
     pub text: String,
-    /// True if Windows cannot use the custom time format.
-    pub time_problem: bool,
-    /// True if Windows cannot use the custom date format.
-    pub date_problem: bool,
+    /// Why the custom time format is not used (then the regional format is).
+    pub time_problem: Option<String>,
+    /// Why the custom date format is not used (then the regional format is).
+    pub date_problem: Option<String>,
 }
 
 /// Function that makes the preview. On Windows it calls the Windows format
@@ -70,6 +70,8 @@ pub struct SettingsState {
     target: Target,
     /// Text in the font search field.
     font_filter: String,
+    /// Font that the list showed last time, to scroll to a new selection.
+    font_shown: String,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -97,6 +99,7 @@ impl SettingsState {
             tab: Tab::Monitors,
             target: Target::Defaults,
             font_filter: String::new(),
+            font_shown: String::new(),
             text_hex: String::new(),
             background_hex: String::new(),
         }
@@ -306,7 +309,7 @@ impl SettingsState {
     fn format_tab(&mut self, ui: &mut Ui) {
         ui.heading("Format");
         ui.checkbox(&mut self.config.show_date, "Show date");
-        let custom_time = crate::timefmt::custom_pattern(&self.config.time_format).is_some();
+        let custom_time = crate::timefmt::used_time_pattern(&self.config.time_format).is_some();
         ui.add_enabled_ui(!custom_time, |ui| {
             ui.checkbox(&mut self.config.show_seconds, "Show seconds");
         });
@@ -340,16 +343,13 @@ impl SettingsState {
                 });
                 ui.end_row();
             });
-        if preview.time_problem {
+        for problem in [&preview.time_problem, &preview.date_problem]
+            .into_iter()
+            .flatten()
+        {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "Windows cannot use this time format. The clock uses the regional format.",
-            );
-        }
-        if preview.date_problem {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Windows cannot use this date format. The clock uses the regional format.",
+                format!("Custom {problem}. The clock uses the regional format."),
             );
         }
         ui.add_space(8.0);
@@ -380,23 +380,38 @@ impl SettingsState {
             .show(ui, |ui| {
                 ui.label("Font");
                 ui.vertical(|ui| {
-                    egui::ComboBox::from_id_salt("font")
-                        .selected_text(s.font.clone())
-                        .width(240.0)
-                        .height(320.0)
-                        .show_ui(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.font_filter)
-                                    .hint_text("Search")
-                                    .desired_width(200.0),
-                            );
-                            let filter = self.font_filter.to_lowercase();
-                            for name in &self.fonts {
-                                if filter.is_empty() || name.to_lowercase().contains(&filter) {
-                                    ui.selectable_value(&mut s.font, name.clone(), name);
+                    // A search field and a list in the tab, not a drop-down:
+                    // a text field in a drop-down closes it on click (M4b test).
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.font_filter)
+                            .hint_text("Search fonts")
+                            .desired_width(260.0),
+                    );
+                    let filter = self.font_filter.to_lowercase();
+                    // Scroll to the selected font when it changes from outside
+                    // the list (first view, other monitor, reset).
+                    let scroll = self.font_shown != s.font;
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("fonts")
+                            .max_height(150.0)
+                            .min_scrolled_height(150.0)
+                            .show(ui, |ui| {
+                                ui.set_width(250.0);
+                                for name in &self.fonts {
+                                    if !filter.is_empty() && !name.to_lowercase().contains(&filter)
+                                    {
+                                        continue;
+                                    }
+                                    let response =
+                                        ui.selectable_value(&mut s.font, name.clone(), name);
+                                    if scroll && *name == s.font {
+                                        response.scroll_to_me(Some(egui::Align::Center));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
+                    self.font_shown = s.font.clone();
                     if !self.fonts.is_empty() && !self.fonts.contains(&s.font) {
                         ui.weak("This font is not installed. Windows uses a similar font.");
                     }
@@ -595,8 +610,8 @@ mod tests {
             vec!["Arial".into(), "Segoe UI Semibold".into()],
             Box::new(|c: &Config| FormatPreview {
                 text: format!("12:34\n{}", c.date_format),
-                time_problem: c.time_format == "bad",
-                date_problem: false,
+                time_problem: (c.time_format == "bad").then(|| "bad".to_string()),
+                date_problem: None,
             }),
         )
     }

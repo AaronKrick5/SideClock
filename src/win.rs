@@ -1239,10 +1239,23 @@ impl ClockWindow {
     ) -> Result<Rect, String> {
         let hwnd = hwnd_from(self.hwnd);
         // One line of text for each line of the clock (time, then date).
-        let lines: Vec<Vec<u16>> = text
+        // Each line is split into digits and other text, so that each digit
+        // can get a cell of the same width.
+        let lines: Vec<Vec<(geometry::Piece, Vec<u16>)>> = text
             .lines()
-            .map(|line| line.encode_utf16().collect::<Vec<u16>>())
             .filter(|line| !line.is_empty())
+            .map(|line| {
+                geometry::split_digits(line)
+                    .into_iter()
+                    .map(|piece| {
+                        let wide = match &piece {
+                            geometry::Piece::Digit(c) => c.to_string().encode_utf16().collect(),
+                            geometry::Piece::Text(t) => t.encode_utf16().collect(),
+                        };
+                        (piece, wide)
+                    })
+                    .collect()
+            })
             .collect();
         if lines.is_empty() {
             return Err("empty text".into());
@@ -1282,14 +1295,29 @@ impl ClockWindow {
             );
             let old_font = SelectObject(dc, HGDIOBJ::from(font));
 
-            let sizes: Vec<(i32, i32)> = lines
-                .iter()
-                .map(|line| {
-                    let mut size = SIZE::default();
-                    let _ = GetTextExtentPoint32W(dc, line, &mut size);
-                    (size.cx, size.cy)
-                })
-                .collect();
+            let measure = |wide: &[u16]| {
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, wide, &mut size);
+                (size.cx, size.cy)
+            };
+            // Width of the widest digit of this font: the cell of each digit.
+            let digit_cell = ('0'..='9')
+                .map(|c| measure(&c.to_string().encode_utf16().collect::<Vec<u16>>()).0)
+                .max()
+                .unwrap_or(0);
+            // For each line: (width, height) and the x position of each piece.
+            let mut sizes: Vec<(i32, i32)> = Vec::with_capacity(lines.len());
+            let mut piece_x: Vec<Vec<i32>> = Vec::with_capacity(lines.len());
+            for line in &lines {
+                let measured: Vec<(i32, i32)> =
+                    line.iter().map(|(_, wide)| measure(wide)).collect();
+                let pieces: Vec<geometry::Piece> = line.iter().map(|(p, _)| p.clone()).collect();
+                let widths: Vec<i32> = measured.iter().map(|m| m.0).collect();
+                let (line_width, xs) = geometry::piece_layout(&pieces, &widths, digit_cell);
+                let line_height = measured.iter().map(|m| m.1).max().unwrap_or(0);
+                sizes.push((line_width, line_height));
+                piece_x.push(xs);
+            }
             let (width, height, positions) =
                 geometry::layout_lines(&sizes, pad_x, pad_y, settings.text_align);
 
@@ -1316,8 +1344,12 @@ impl ClockWindow {
                     // White text on the black (all zero) bitmap.
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, COLORREF(0x00FF_FFFF));
-                    for (line, &(line_x, line_y)) in lines.iter().zip(&positions) {
-                        let _ = TextOutW(dc, line_x, line_y, line);
+                    for ((line, xs), &(line_x, line_y)) in
+                        lines.iter().zip(&piece_x).zip(&positions)
+                    {
+                        for ((_, wide), x) in line.iter().zip(xs) {
+                            let _ = TextOutW(dc, line_x + x, line_y, wide);
+                        }
                     }
                     let _ = GdiFlush();
 

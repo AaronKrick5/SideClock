@@ -19,6 +19,81 @@ pub fn pattern_has_seconds(pattern: &str) -> bool {
     false
 }
 
+/// Which line a custom pattern is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatternKind {
+    Time,
+    Date,
+}
+
+/// Check a custom pattern before Windows uses it. Windows copies letters
+/// that are not format codes into the text without a warning, so the check
+/// is done here (user decision 2026-12-15: random text must not appear).
+///
+/// Rules:
+/// - Time: h, H, m, s (1 or 2 times), t (1 or 2 times).
+/// - Date: d, M (1 to 4 times), y (1, 2, 4, or 5 times), g (1 or 2 times).
+/// - Other letters must be in single quotes. `''` is one quote character.
+/// - Characters that are not letters (`:` `.` `,` `-` `/` space, digits) are
+///   allowed as they are.
+/// - The pattern must have at least one format code.
+///
+/// Returns None if the pattern is good, else a short reason for the user.
+pub fn pattern_problem(pattern: &str, kind: PatternKind) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut codes = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            // Quoted text, or '' for one quote character.
+            let mut j = i + 1;
+            loop {
+                match chars.get(j) {
+                    None => return Some("a single quote is not closed".into()),
+                    Some('\'') if chars.get(j + 1) == Some(&'\'') => j += 2,
+                    Some('\'') => break,
+                    Some(_) => j += 1,
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        if !c.is_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let run = chars[i..].iter().take_while(|&&x| x == c).count();
+        let allowed: &[usize] = match (kind, c) {
+            (PatternKind::Time, 'h' | 'H' | 'm' | 's' | 't') => &[1, 2],
+            (PatternKind::Date, 'd' | 'M') => &[1, 2, 3, 4],
+            (PatternKind::Date, 'y') => &[1, 2, 4, 5],
+            (PatternKind::Date, 'g') => &[1, 2],
+            _ => {
+                return Some(format!(
+                    "'{c}' is not a {} code; put other text in single quotes",
+                    match kind {
+                        PatternKind::Time => "time",
+                        PatternKind::Date => "date",
+                    }
+                ));
+            }
+        };
+        if !allowed.contains(&run) {
+            return Some(format!(
+                "'{}' is not a valid code",
+                c.to_string().repeat(run)
+            ));
+        }
+        codes += 1;
+        i += run;
+    }
+    if codes == 0 {
+        return Some("the format has no time or date code".into());
+    }
+    None
+}
+
 /// The custom pattern to use, or None for the Windows regional format.
 /// An empty or blank setting means the regional format.
 pub fn custom_pattern(setting: &str) -> Option<&str> {
@@ -30,10 +105,16 @@ pub fn custom_pattern(setting: &str) -> Option<&str> {
     }
 }
 
-/// True if the time line shows seconds. With a custom time format the
-/// pattern decides; the "Show seconds" option is not used.
+/// The custom time pattern that the clock really uses: None if the setting
+/// is blank or the pattern has a problem (then the regional format is used).
+pub fn used_time_pattern(setting: &str) -> Option<&str> {
+    custom_pattern(setting).filter(|p| pattern_problem(p, PatternKind::Time).is_none())
+}
+
+/// True if the time line shows seconds. With a usable custom time format
+/// the pattern decides; the "Show seconds" option is not used.
 pub fn seconds_shown(custom_time: &str, show_seconds: bool) -> bool {
-    match custom_pattern(custom_time) {
+    match used_time_pattern(custom_time) {
         Some(pattern) => pattern_has_seconds(pattern),
         None => show_seconds,
     }
@@ -71,6 +152,56 @@ mod tests {
         // Quoted text is not a format code.
         assert!(!pattern_has_seconds("HH:mm 'secs'"));
         assert!(pattern_has_seconds("'at' HH:mm:ss"));
+    }
+
+    #[test]
+    fn good_patterns() {
+        for p in [
+            "HH:mm:ss",
+            "h:mm tt",
+            "H.mm",
+            "'at' HH:mm",
+            "HH'h'mm",
+            "HH:mm ''",
+        ] {
+            assert_eq!(pattern_problem(p, PatternKind::Time), None, "{p}");
+        }
+        for p in [
+            "ddd d MMM",
+            "dddd, MMMM d, yyyy",
+            "yy-MM-dd",
+            "d/M/y",
+            "'week' d",
+            "gg yyyy",
+        ] {
+            assert_eq!(pattern_problem(p, PatternKind::Date), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn bad_custom_time_pattern_uses_the_seconds_option() {
+        assert!(!seconds_shown("HH:mm", true));
+        assert!(seconds_shown("hello", true));
+        assert!(!seconds_shown("hello", false));
+        assert_eq!(used_time_pattern(" HH:mm "), Some("HH:mm"));
+        assert_eq!(used_time_pattern("x"), None);
+    }
+
+    #[test]
+    fn bad_patterns() {
+        let time = |p| pattern_problem(p, PatternKind::Time);
+        let date = |p| pattern_problem(p, PatternKind::Date);
+        assert!(time("hello").is_some());
+        assert!(time("HH:mm at").is_some());
+        assert!(time("HHH:mm").is_some());
+        assert!(time("HH:mm 'open").is_some());
+        assert!(time("':'").is_some(), "only quoted text, no code");
+        assert!(time("dd HH").is_some(), "date code in time format");
+        assert!(date("ddddd").is_some());
+        assert!(date("yyy").is_some());
+        assert!(date("d x M").is_some());
+        assert!(date("HH").is_some(), "time code in date format");
+        assert!(date("--").is_some());
     }
 
     #[test]

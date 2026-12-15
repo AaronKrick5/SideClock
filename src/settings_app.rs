@@ -113,8 +113,8 @@ fn preview(config: &Config) -> FormatPreview {
     let made = crate::app::make_clock_text(config);
     FormatPreview {
         text: made.text,
-        time_problem: made.time_problem.is_some(),
-        date_problem: made.date_problem.is_some(),
+        time_problem: made.time_problem,
+        date_problem: made.date_problem,
     }
 }
 
