@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "windowsclock"
-version = "0.2.2"
+version = "0.2.5"
 dependencies = [
  "serde",
  "serde_json",

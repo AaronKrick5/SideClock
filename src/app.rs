@@ -29,6 +29,9 @@ struct Clock {
     hidden_for_fullscreen: bool,
     /// Last diagnostic text of the windows below the clock (build M2b only).
     last_report: String,
+    /// "Always on top" full-screen window at the clock position while the
+    /// hide option is off. The clock is kept in front of it.
+    keep_above: Option<isize>,
 }
 
 struct App {
@@ -315,34 +318,31 @@ impl App {
                         window,
                         hidden_for_fullscreen: false,
                         last_report: String::new(),
+                        keep_above: None,
                     }),
                     Err(error) => log(&format!("cannot create clock window: {error}")),
                 }
             }
         }
 
-        // The regular full-screen check runs only when it is necessary.
-        win::set_fullscreen_timer(self.config.hide_on_fullscreen && !self.clocks.is_empty());
+        // The regular full-screen check runs while a clock exists. With the
+        // hide option off it is still necessary: an "always on top"
+        // full-screen window would cover the clock.
+        win::set_fullscreen_timer(!self.clocks.is_empty());
         self.update_fullscreen();
         self.draw_all();
     }
 
-    /// Check for each clock if a full-screen application is below it.
-    /// Returns true if the state of a clock changed.
+    /// Check for each clock if a full-screen application is at its position.
+    /// Option on: the clock hides. Option off: the clock is kept in front of
+    /// an "always on top" full-screen window.
+    /// Returns true if the hide state of a clock changed.
     fn update_fullscreen(&mut self) -> bool {
         let mut changed = false;
-        if !self.config.hide_on_fullscreen {
-            for clock in &mut self.clocks {
-                if clock.hidden_for_fullscreen {
-                    clock.hidden_for_fullscreen = false;
-                    changed = true;
-                }
-            }
-            return changed;
-        }
         if self.clocks.is_empty() {
             return false;
         }
+        let hide_option = self.config.hide_on_fullscreen;
         let windows = win::visible_windows();
         for clock in &mut self.clocks {
             let Some(monitor) = self.monitors.iter().find(|m| m.runtime_key() == clock.key) else {
@@ -350,10 +350,10 @@ impl App {
             };
             let point = win::clock_point(monitor.rect, monitor.dpi);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
-            let hide = found.is_some();
-            // Diagnostic (builds M2b, M2c): write the windows below the clock when they change.
+            let hide = hide_option && found.is_some();
+            // Diagnostic (builds M2b to M2f): write the windows below the clock when they change.
             let report = format!(
-                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {}",
+                "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide={}, windows below: {} | {} | {}",
                 monitor.name,
                 monitor.rect.left,
                 monitor.rect.top,
@@ -363,7 +363,8 @@ impl App {
                 point.1,
                 hide,
                 fullscreen::describe_below(&windows, point, 3),
-                win::skipped_windows_report(point)
+                win::skipped_windows_report(point),
+                win::foreground_report()
             );
             if report != clock.last_report {
                 log(&report);
@@ -373,12 +374,32 @@ impl App {
                 clock.hidden_for_fullscreen = hide;
                 changed = true;
                 match found {
-                    Some(window) => log(&format!(
+                    Some(window) if hide => log(&format!(
                         "full-screen: hide clock on {} (window class {})",
                         monitor.name, window.class_name
                     )),
-                    None => log(&format!("full-screen: show clock on {}", monitor.name)),
+                    _ => log(&format!("full-screen: show clock on {}", monitor.name)),
                 }
+            }
+            // Option off: keep the clock in front of an "always on top"
+            // full-screen window. A normal full-screen window is already
+            // behind the clock.
+            let keep_above = match found {
+                Some(window) if !hide_option && fullscreen::is_topmost(window) => Some(window),
+                _ => None,
+            };
+            let target = keep_above.map(|w| w.hwnd);
+            if target != clock.keep_above {
+                if let Some(window) = keep_above {
+                    log(&format!(
+                        "full-screen: keep clock in front on {} (window class {})",
+                        monitor.name, window.class_name
+                    ));
+                }
+                clock.keep_above = target;
+            }
+            if let Some(target) = clock.keep_above {
+                clock.window.place_above(target);
             }
         }
         changed
@@ -395,6 +416,10 @@ impl App {
                     if let Err(error) = clock.window.draw(&text, monitor.rect, monitor.dpi) {
                         clock.window.hide();
                         log(&format!("draw failed on {}: {error}", monitor.name));
+                    } else if let Some(target) = clock.keep_above {
+                        // The draw puts the clock below the taskbar. Put it
+                        // in front of the full-screen window again.
+                        clock.window.place_above(target);
                     }
                 }
                 // No position is known for this window. Never show it.
