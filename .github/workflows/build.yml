@@ -34,9 +34,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # The tool comes from the cargo-deny releases on GitHub, not as a
+      # Docker image: Docker Hub limits blocked the check (2026-12-16).
+      - uses: taiki-e/install-action@v2
         with:
-          command: check advisories licenses bans sources
+          tool: cargo-deny
+      - name: Check components
+        run: cargo deny check advisories licenses bans sources
 
   build:
     name: Build ${{ matrix.name }}
