@@ -1,0 +1,93 @@
+name: Release
+
+# A version tag (for example v1.0.0) makes a GitHub Release with the program
+# files for x64 and ARM64, a SHA-256 list (used by the update check), and the
+# release notes from CHANGELOG.md. Build M6.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: x64
+            target: x86_64-pc-windows-msvc
+          - name: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain and target
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+      - name: Tag must match the program version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match the version $version in Cargo.toml"
+          }
+      - name: Tests
+        if: matrix.name == 'x64'
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Name the program file
+        shell: pwsh
+        run: Copy-Item target/${{ matrix.target }}/release/SideClock.exe SideClock-${{ matrix.name }}.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: SideClock-${{ matrix.name }}.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+      - name: SHA-256 list
+        working-directory: files
+        run: |
+          sha256sum SideClock-x64.exe SideClock-arm64.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "CHANGELOG.md has no section for $version" >&2
+            exit 1
+          fi
+          cat notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" files/SideClock-x64.exe files/SideClock-arm64.exe \
+            files/SHA256SUMS.txt --title "SideClock ${GITHUB_REF_NAME#v}" --notes-file notes.md $pre

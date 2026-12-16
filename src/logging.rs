@@ -44,8 +44,20 @@ fn rotate_if_large(path: &Path, limit: u64) -> bool {
         && fs::rename(path, path.with_extension("log.old")).is_ok()
 }
 
+/// True after "Remove SideClock": no more lines, so that no file is made
+/// again in the deleted folder.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Stop writing to the log (after "Remove SideClock").
+pub fn stop() {
+    STOPPED.store(true, Ordering::Relaxed);
+}
+
 /// Write one line. Errors are ignored: a log problem must not stop the clock.
 pub fn log(timestamp: &str, text: &str) {
+    if STOPPED.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(path) = LOG_PATH.get() else { return };
     if OWNER.load(Ordering::Relaxed) {
         let count = WRITES.fetch_add(1, Ordering::Relaxed) + 1;

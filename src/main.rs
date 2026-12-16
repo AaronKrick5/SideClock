@@ -1,6 +1,6 @@
 //! SideClock: a clock overlay for Windows 11.
 //!
-//! Build M5: start at sign-in, one running program, self-restart, health log.
+//! Build M6: update check (weekly, tray balloon), Remove SideClock, release.
 //! The settings window is a separate process, started with `--settings`.
 
 // No console window on Windows.
@@ -21,6 +21,7 @@ mod monitors;
 mod render;
 mod settings_ui;
 mod timefmt;
+mod update;
 
 #[cfg(windows)]
 mod app;
@@ -35,13 +36,17 @@ pub const SETTINGS_ARGUMENT: &str = "--settings";
 /// Command-line argument of the self-restart after an internal error.
 pub const RESTARTED_ARGUMENT: &str = "--restarted";
 
+/// Command-line argument of the start after an update (build M6).
+pub const UPDATED_ARGUMENT: &str = "--updated";
+
 fn main() {
     #[cfg(windows)]
     {
         if std::env::args().skip(1).any(|a| a == SETTINGS_ARGUMENT) {
             settings_app::run();
         } else {
-            app::run(std::env::args().skip(1).any(|a| a == RESTARTED_ARGUMENT));
+            let has = |name: &str| std::env::args().skip(1).any(|a| a == name);
+            app::run(has(RESTARTED_ARGUMENT), has(UPDATED_ARGUMENT));
         }
     }
 

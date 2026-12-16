@@ -237,6 +237,83 @@ impl SettingsApp {
     }
 }
 
+/// Text of the warning before "Remove SideClock" (user decision 2026-12-16:
+/// warn that everything is removed).
+const REMOVE_WARNING: &str = "Remove SideClock from this PC?\n\n\
+This removes everything:\n\n\
+- The clock stops now.\n\
+- SideClock no longer starts when you sign in.\n\
+- All settings are deleted: monitors, appearance, formats, favorite fonts.\n\
+- All log files are deleted.\n\
+(Folder: %LOCALAPPDATA%\\SideClock)\n\n\
+This cannot be undone.\n\n\
+The program file itself stays. After the removal its folder opens, so that you \
+can delete SideClock.exe.";
+
+/// "Remove SideClock" (build M6): stop the clock program, remove the start
+/// at sign-in, delete the data folder, and show the program file. Returns
+/// true if the removal was done.
+fn remove_sideclock() -> bool {
+    if !win::ask_warning(win::SETTINGS_TITLE, REMOVE_WARNING) {
+        log("remove: cancelled");
+        return false;
+    }
+    log("remove: started");
+    // Wait until the clock program has ended completely (it holds the run
+    // lock until then), so that its last log line is written before the
+    // folder is deleted.
+    let ended = win::close_running(10_000)
+        && matches!(
+            win::acquire_instance(10_000),
+            Ok(win::InstanceLock::Acquired { .. })
+        );
+    if !ended {
+        win::message_box(
+            win::SETTINGS_TITLE,
+            "The clock program did not stop. Nothing was removed. Use Exit in its menu and try again.",
+        );
+        return false;
+    }
+    let mut problems = Vec::new();
+    if let Err(error) = win::set_start_at_sign_in(false) {
+        problems.push(error);
+    }
+    // No more log lines: they would make the folder again.
+    logging::stop();
+    let dir = config::data_dir();
+    let mut removed = !dir.exists();
+    for _ in 0..10 {
+        if removed {
+            break;
+        }
+        removed = std::fs::remove_dir_all(&dir).is_ok() || !dir.exists();
+        if !removed {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    if !removed {
+        problems.push(format!(
+            "The folder {} was not deleted completely.",
+            dir.display()
+        ));
+    }
+    let text = if problems.is_empty() {
+        "SideClock was removed.\n\nThe program folder opens now. Delete SideClock.exe to finish."
+            .to_string()
+    } else {
+        format!(
+            "SideClock was removed, with problems:\n\n{}\n\nThe program folder opens now. \
+             Delete SideClock.exe to finish.",
+            problems.join("\n")
+        )
+    };
+    win::message_box(win::SETTINGS_TITLE, &text);
+    if let Ok(program) = std::env::current_exe() {
+        win::show_in_explorer(&program);
+    }
+    true
+}
+
 /// Frame in which the window size is checked one time (after the layout of
 /// the first frames).
 const START_SIZE_FRAME: u32 = 3;
@@ -275,6 +352,12 @@ impl eframe::App for SettingsApp {
             } else {
                 ui.ctx().request_repaint();
             }
+        }
+        if self.state.take_remove_request() && remove_sideclock() {
+            // Everything is deleted: close without saving.
+            self.changed_at = None;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         if self.state.take_setup_request() {
             // The clock program asks the questions (its windows, its monitor

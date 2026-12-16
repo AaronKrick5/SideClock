@@ -1,0 +1,28 @@
+# Changes
+
+The release workflow uses the section of a version as its release notes.
+
+## [1.0.0] - 2026-12-16
+
+First public release.
+
+- Clock on the monitors you select, and on no other monitor. Monitors are found again by their
+  model code after sleep, cable changes, and restarts.
+- Per monitor: show clock, always on top or behind all windows, hide for full-screen programs,
+  default or own settings.
+- Format: date and seconds, Windows regional formats, or custom time and date formats with a
+  preview and checks.
+- Appearance: font with favorites, size 8 to 200 pt, text and background colors, background box,
+  3 px outline, or none, opacity.
+- Position: top or bottom; left, center, or right; distance from the edges; text alignment.
+- Start at sign-in (asked at the first start), one running program, restart after an internal
+  error, tray icon with a menu.
+- Weekly update check with a notification; updates install only after your OK and are checked
+  against the SHA-256 list of the release.
+- Remove SideClock in the settings: removes the start at sign-in, settings, and log files.
+
+Notes:
+
+- The program file is not signed. Windows can show "Windows protected your PC" at the first
+  start: select More info, then Run anyway.
+- The ARM64 program file is built automatically but not tested yet.

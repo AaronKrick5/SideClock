@@ -1,30 +1,83 @@
 # SideClock
 
-A small clock overlay for Windows 11. It shows a clock that is always visible on the
-monitors you select, and on no other monitor.
-
-Status: early development. The clock shows on the monitors you select, has a tray icon with a
-menu, can hide for full-screen applications, and has a settings window for position, appearance,
-and date and time formats, for all monitors or per monitor. Start at sign-in comes in a later build.
-
-The program file is `SideClock.exe`. Settings and the log are in `%LOCALAPPDATA%\SideClock`.
+A small clock for Windows 11 that stays visible on the monitors you select, and never draws on
+the others.
 
 ## Why
 
 Windows 11 applies taskbar auto-hide to all monitors. If you hide the taskbar to protect an
-OLED monitor from burn-in, the clock on your other monitors is hidden too. SideClock gives
-a clock on the monitors you select, and it never draws on the others.
+OLED monitor from burn-in, the clock on your other monitors is hidden too. SideClock gives you a
+clock on the monitors you choose, and nothing on the rest.
+
+## Features
+
+- A clock per monitor, on or off, that stays correct after sleep, monitor changes, and restarts.
+- Always on top (below the taskbar when it slides into view), or behind all windows so that it
+  shows only on the desktop.
+- Hides for full-screen programs such as videos and games (per monitor, can be turned off).
+- Position, font, size (8 to 200 pt), colors, background box, outline, or none.
+- Date and seconds, Windows regional formats, or your own time and date formats.
+- Default settings for all monitors, or own settings per monitor.
+- Starts at sign-in (optional), tray icon with a menu, weekly update check (optional).
+
+## Download and install
+
+1. Open the [latest release](https://github.com/AaronKrick5/SideClock/releases/latest) and
+   download `SideClock-x64.exe` (most PCs) or `SideClock-arm64.exe` (Windows on ARM; not tested
+   yet).
+2. Put the file in a folder of your own, for example `%LOCALAPPDATA%\Programs\SideClock`. You
+   can rename it to `SideClock.exe`. Use a folder that you can write to without administrator
+   rights (not `Program Files`), so that updates can replace the file.
+3. Start it. At the first start SideClock asks which monitors get a clock, and if it should
+   start when you sign in.
+
+The program file is not signed. When you start it the first time, Windows can show
+"Windows protected your PC". Select **More info**, then **Run anyway**. The source code and the
+automated build of each release are public in this repository. To check a download, compare its
+SHA-256 value with `SHA256SUMS.txt` in the release:
+
+```
+Get-FileHash .\SideClock-x64.exe -Algorithm SHA256
+```
+
+## Use
+
+- Right-click the clock or the SideClock tray icon for the menu: clock per monitor, date,
+  seconds, Settings, Check for updates, Exit.
+- **Settings** has the tabs System (general options, monitors, about), Format, Appearance, and
+  Position. Changes apply at once.
+- **Initial setup** (Settings > System > Monitors) asks the first-start questions again.
+- Settings and the log file are in `%LOCALAPPDATA%\SideClock`.
+
+## Updates
+
+Once a week SideClock asks GitHub for a newer release (Settings > System > General > Check for
+updates weekly). If there is one, a notification appears. Click it to install: SideClock
+downloads the new program file from the release, checks its SHA-256 value, puts it in place, and
+starts again. Your settings stay. Nothing is installed without your OK. SideClock sends no other
+data anywhere.
+
+## Remove
+
+Settings > System > General > **Remove SideClock**. This stops the clock, removes the start at
+sign-in, and deletes all settings and log files. Then the program folder opens: delete the
+program file to finish.
+
+## Problems and support
+
+Report a problem on the [Issues](https://github.com/AaronKrick5/SideClock/issues) page. For a
+problem with the clock position or with full-screen programs, turn on Settings > System >
+General > Developer logs, repeat the problem, and attach `%LOCALAPPDATA%\SideClock\sideclock.log`.
+
+SideClock is free and open source. If you find it valuable, you can support it through
+[GitHub Sponsors](https://github.com/sponsors/AaronKrick5).
 
 ## Technology
 
-- Rust, with Microsoft's `windows` crate. Only documented Windows interfaces.
+- Rust, with Microsoft's `windows` crate. Only documented Windows interfaces. The settings
+  window uses egui.
 - Targets: Windows 11, x64 and ARM64. ARM64 builds are not tested yet.
 - All `unsafe` code is in the `src/win.rs` module.
-
-## Development builds
-
-Each change is built by GitHub Actions. Development builds are on the Actions page as
-artifacts. They are not signed, so Windows shows a confirmation before the first start.
 
 ## Build from source
 
@@ -32,7 +85,9 @@ artifacts. They are not signed, so Windows shows a confirmation before the first
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-The compiler version is fixed in `rust-toolchain.toml`.
+The compiler version is fixed in `rust-toolchain.toml`. Each change is built and tested by
+GitHub Actions. A version tag (`v1.2.3`) makes a release with the program files and
+`SHA256SUMS.txt` (`.github/workflows/release.yml`); the notes come from `CHANGELOG.md`.
 
 ## Component checks
 
