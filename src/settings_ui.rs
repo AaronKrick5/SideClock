@@ -7,11 +7,11 @@
 //! Rules (user decisions 2026-12-15):
 //! - A change takes effect at once and is saved at once. No OK or Cancel.
 //! - One set of default settings. Each monitor uses them or has its own.
-//! - Tabs: Monitors, Position, Appearance, Format, General.
+//! - Tabs: System (General, Monitors, About), Format, Appearance, Position.
 
 use crate::config::{
-    ClockSettings, Config, HorizontalPosition, MAX_FONT_SIZE, MAX_OFFSET, MIN_FONT_SIZE, Rgb,
-    TextAlign, VerticalEdge,
+    BackgroundStyle, ClockSettings, Config, HorizontalPosition, MAX_FONT_SIZE, MAX_OFFSET,
+    MIN_FONT_SIZE, OUTLINE_WIDTH, Rgb, TextAlign, VerticalEdge,
 };
 use egui::Ui;
 
@@ -80,6 +80,11 @@ pub struct SettingsState {
     /// Bottom edge of the tab content in the last frame (points). Used by
     /// the test that checks the default window size.
     content_bottom: f32,
+    /// Right edge of the tab content in the last frame (points).
+    content_right: f32,
+    /// Web addresses that the user clicked (About section). The window
+    /// program opens them in the browser.
+    open_requests: Vec<String>,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -87,19 +92,41 @@ pub struct SettingsState {
 
 /// Size of the settings window at start (points, inner size). All tabs fit
 /// without scrolling (test `every_tab_fits_the_default_window_size`).
-pub const WINDOW_SIZE: [f32; 2] = [600.0, 640.0];
+pub const WINDOW_SIZE: [f32; 2] = [800.0, 680.0];
 /// Smallest size of the settings window. Tabs then scroll.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
+/// Space kept free above and below the window when it grows at start.
+const SCREEN_MARGIN: f32 = 80.0;
+
+/// Window height at start, if it must be different from `WINDOW_SIZE`:
+/// higher when the content needs more (for example the System tab with
+/// five or more monitors), lower on a small screen. `needed` is the content
+/// height, `screen` the height of the monitor (points). The window is never
+/// higher than the screen; on a small screen the tabs can then scroll.
+pub fn start_height(needed: f32, screen: f32) -> Option<f32> {
+    let limit = (screen - SCREEN_MARGIN).max(MIN_WINDOW_SIZE[1]);
+    let height = needed.max(WINDOW_SIZE[1]).min(limit);
+    (height != WINDOW_SIZE[1]).then_some(height)
+}
+
 /// Height of the font list in the Appearance tab (points).
 const FONT_LIST_HEIGHT: f32 = 200.0;
 
-/// Tabs in the order of the tab bar. Format is second (user decision
-/// 2026-12-16).
+/// Tabs in the order of the tab bar. Format second, Appearance third (user
+/// decisions 2026-12-16).
 const TABS: [(Tab, &str); 4] = [
     (Tab::System, "System"),
     (Tab::Format, "Format"),
-    (Tab::Position, "Position"),
     (Tab::Appearance, "Appearance"),
+    (Tab::Position, "Position"),
+];
+
+/// Buttons in each monitor box: open a tab with the settings of that
+/// monitor. Same order as the tabs.
+const EDIT_BUTTONS: [(Tab, &str); 3] = [
+    (Tab::Format, "Edit format..."),
+    (Tab::Appearance, "Edit appearance..."),
+    (Tab::Position, "Edit position..."),
 ];
 
 /// Which part of the clock settings a tab shows.
@@ -128,9 +155,23 @@ impl SettingsState {
             font_shown: String::new(),
             font_list_target: None,
             content_bottom: 0.0,
+            content_right: 0.0,
+            open_requests: Vec::new(),
             text_hex: String::new(),
             background_hex: String::new(),
         }
+    }
+
+    /// Height that the content of the open tab needed in the last frame,
+    /// from the top of the window (points).
+    pub fn needed_height(&self) -> f32 {
+        // Bottom margin of the central panel.
+        self.content_bottom + 8.0
+    }
+
+    /// Web addresses that the user clicked since the last call.
+    pub fn take_open_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.open_requests)
     }
 
     /// Use settings that were changed outside the window (for example in the
@@ -168,15 +209,31 @@ impl SettingsState {
                     Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
                 });
             self.content_bottom = output.inner_rect.top() + output.content_size.y;
+            self.content_right = output.inner_rect.left() + output.content_size.x;
         });
 
         self.config != before
     }
 
+    /// System tab: General first (user decision 2026-12-16), Monitors,
+    /// then About.
     fn system_tab(&mut self, ui: &mut Ui) {
+        self.general_section(ui);
+        ui.add_space(16.0);
         self.monitors_section(ui);
         ui.add_space(16.0);
-        self.general_section(ui);
+        self.about_section(ui);
+    }
+
+    fn about_section(&mut self, ui: &mut Ui) {
+        ui.heading("About");
+        ui.label(crate::buildinfo::summary());
+        // Each link on its own line (user decision 2026-12-16).
+        for (text, url) in ABOUT_LINKS {
+            if ui.link(text).on_hover_text(url).clicked() {
+                self.open_requests.push(url.to_string());
+            }
+        }
     }
 
     fn monitors_section(&mut self, ui: &mut Ui) {
@@ -186,54 +243,93 @@ impl SettingsState {
         if self.monitors.is_empty() {
             ui.label("Windows reports no monitors.");
         }
-        for index in 0..self.monitors.len() {
-            let m = self.monitors[index].clone();
-            ui.group(|ui| {
-                ui.set_width(ui.available_width());
-                if !m.stable {
-                    ui.label(&m.label);
-                    ui.weak(
-                        "Windows gives no hardware data for this monitor. It cannot show a clock.",
-                    );
-                    return;
+        // Two boxes in a row, so that four monitors fit the window with no
+        // scrolling (user decision 2026-12-16).
+        let indexes: Vec<usize> = (0..self.monitors.len()).collect();
+        for pair in indexes.chunks(2) {
+            ui.columns(2, |columns| {
+                for (column, &index) in columns.iter_mut().zip(pair) {
+                    self.monitor_box(column, index);
                 }
-                let mut enabled = self.config.is_enabled(&m.model, &m.instance, m.same_model);
-                if ui
-                    .checkbox(&mut enabled, format!("Show clock on {}", m.label))
-                    .changed()
-                {
-                    self.config
-                        .set_enabled(&m.model, &m.instance, &m.name, m.same_model, enabled);
-                }
-                let mut own = self
-                    .config
-                    .custom_settings(&m.model, &m.instance, m.same_model)
-                    .is_some();
-                ui.horizontal(|ui| {
-                    let before = own;
-                    ui.radio_value(&mut own, false, "Use the default settings");
-                    ui.radio_value(&mut own, true, "Own settings");
-                    if own != before {
-                        let custom = own.then(|| self.config.defaults.clone());
-                        self.config.set_custom(
-                            &m.model,
-                            &m.instance,
-                            &m.name,
-                            m.same_model,
-                            custom,
-                        );
-                    }
-                    if ui.button("Edit position...").clicked() {
-                        self.target = Target::Monitor(index);
-                        self.tab = Tab::Position;
-                    }
-                    if ui.button("Edit appearance...").clicked() {
-                        self.target = Target::Monitor(index);
-                        self.tab = Tab::Appearance;
-                    }
-                });
             });
         }
+    }
+
+    /// One box per monitor: a title line with the name and the resolution,
+    /// then each option on its own line (user decision 2026-12-16).
+    fn monitor_box(&mut self, ui: &mut Ui, index: usize) {
+        let m = self.monitors[index].clone();
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(&m.label).strong());
+            if !m.stable {
+                ui.weak("Windows gives no hardware data for this monitor. It cannot show a clock.");
+                return;
+            }
+            let mut enabled = self.config.is_enabled(&m.model, &m.instance, m.same_model);
+            if ui.checkbox(&mut enabled, "Show clock").changed() {
+                self.config
+                    .set_enabled(&m.model, &m.instance, &m.name, m.same_model, enabled);
+            }
+            // "Always on top" is the opposite of the saved desktop-only
+            // choice (user decision 2026-12-16), so that saved choices stay
+            // as they are.
+            let mut on_top = !self
+                .config
+                .is_desktop_only(&m.model, &m.instance, m.same_model);
+            if ui
+                .add_enabled(enabled, egui::Checkbox::new(&mut on_top, "Always on top"))
+                .on_hover_text(ON_TOP_HELP)
+                .on_disabled_hover_text(ON_TOP_HELP)
+                .changed()
+            {
+                self.config
+                    .set_desktop_only(&m.model, &m.instance, &m.name, m.same_model, !on_top);
+            }
+            let mut hide = self
+                .config
+                .is_hide_on_fullscreen(&m.model, &m.instance, m.same_model);
+            if ui
+                .add_enabled(
+                    enabled && on_top,
+                    egui::Checkbox::new(&mut hide, "Hide on full-screen"),
+                )
+                .on_hover_text(HIDE_HELP)
+                .on_disabled_hover_text(HIDE_HELP)
+                .changed()
+            {
+                self.config.set_hide_on_fullscreen(
+                    &m.model,
+                    &m.instance,
+                    &m.name,
+                    m.same_model,
+                    hide,
+                );
+            }
+            let mut own = self
+                .config
+                .custom_settings(&m.model, &m.instance, m.same_model)
+                .is_some();
+            ui.horizontal(|ui| {
+                let before = own;
+                ui.radio_value(&mut own, false, "Use the default settings");
+                ui.radio_value(&mut own, true, "Own settings");
+                if own != before {
+                    let custom = own.then(|| self.config.defaults.clone());
+                    self.config
+                        .set_custom(&m.model, &m.instance, &m.name, m.same_model, custom);
+                }
+            });
+            // Buttons in the order of the tabs.
+            ui.horizontal(|ui| {
+                for (tab, text) in EDIT_BUTTONS {
+                    if ui.button(text).clicked() {
+                        self.target = Target::Monitor(index);
+                        self.tab = tab;
+                    }
+                }
+            });
+        });
     }
 
     /// Position or Appearance tab: the same selector (default settings or
@@ -517,29 +613,52 @@ impl SettingsState {
                 });
                 ui.end_row();
 
+                // A number field, no slider (user decision 2026-12-16):
+                // drag left or right to change it, or click and type.
                 ui.label("Text size");
                 ui.add(
-                    egui::Slider::new(&mut s.font_size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                        .integer()
+                    egui::DragValue::new(&mut s.font_size)
+                        .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                        .speed(0.5)
                         .suffix(" pt"),
-                );
+                )
+                .on_hover_text("Drag left or right, or click and type a number.");
                 ui.end_row();
 
                 ui.label("Text color");
                 color_field(ui, "text_hex", &mut self.text_hex, &mut s.text_color);
                 ui.end_row();
 
+                // Box, outline, or nothing (user decision 2026-12-16).
+                ui.label("Background");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::Box, "Box");
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::Outline, "Outline")
+                        .on_hover_text(format!(
+                            "A line {OUTLINE_WIDTH} px wide around each character \
+                             (at 100 % Windows scaling)."
+                        ));
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::None, "None");
+                });
+                ui.end_row();
+
+                let background = s.background_style != BackgroundStyle::None;
                 ui.label("Background color");
-                color_field(
-                    ui,
-                    "background_hex",
-                    &mut self.background_hex,
-                    &mut s.background_color,
-                );
+                ui.add_enabled_ui(background, |ui| {
+                    color_field(
+                        ui,
+                        "background_hex",
+                        &mut self.background_hex,
+                        &mut s.background_color,
+                    );
+                });
                 ui.end_row();
 
                 ui.label("Background opacity");
-                ui.add(egui::Slider::new(&mut s.background_opacity, 0..=100).suffix(" %"));
+                ui.add_enabled(
+                    background,
+                    egui::Slider::new(&mut s.background_opacity, 0..=100).suffix(" %"),
+                );
                 ui.end_row();
             });
         ui.weak("Text size is in points at 100 % Windows scaling.");
@@ -547,12 +666,6 @@ impl SettingsState {
 
     fn general_section(&mut self, ui: &mut Ui) {
         ui.heading("General");
-        ui.checkbox(
-            &mut self.config.hide_on_fullscreen,
-            "Hide clock for full-screen applications",
-        );
-        ui.weak("When this is off, the clock stays in front of full-screen windows.");
-        ui.add_space(8.0);
         ui.label("Start at sign-in comes in build M5.");
     }
 }
@@ -562,6 +675,23 @@ impl SettingsState {
 fn format_field_id(kind: &str, target: Target) -> egui::Id {
     egui::Id::unique(("format field", kind, target))
 }
+
+/// Hover text of the "Always on top" checkbox.
+const ON_TOP_HELP: &str = "On: the clock is in front of all windows (below the taskbar). \
+Off: the clock is behind all windows and shows only where the desktop is visible, in front \
+of the desktop icons.";
+
+/// Hover text of the "Hide on full-screen" checkbox.
+const HIDE_HELP: &str = "On: the clock hides while a full-screen program (for example a \
+video or a game) is on this monitor. Off: the clock stays in front of it. Only for clocks \
+that are always on top.";
+
+/// Links in the About section (text, address).
+const ABOUT_LINKS: [(&str, &str); 3] = [
+    ("Project page", crate::buildinfo::REPOSITORY_URL),
+    ("Report a problem", crate::buildinfo::ISSUES_URL),
+    ("Sponsor", crate::buildinfo::SPONSOR_URL),
+];
 
 /// Windows format patterns for the help list (pattern, meaning).
 const PATTERN_HELP: [(&str, &str); 14] = [
@@ -615,6 +745,7 @@ fn reset_appearance(s: &mut ClockSettings) {
     s.text_color = d.text_color;
     s.background_color = d.background_color;
     s.background_opacity = d.background_opacity;
+    s.background_style = d.background_style;
 }
 
 /// Color button with a picker, and a text field for `#RRGGBB`. `buffer`
@@ -872,14 +1003,18 @@ mod tests {
         assert_eq!(state.config.defaults.time_format, "HH:mm");
     }
 
-    /// Monitors for the size test: three that can show a clock (one with
-    /// own settings) and one without hardware data.
-    fn many_monitors() -> Vec<MonitorEntry> {
-        let mut list = monitors();
+    /// Monitors for the size test: `count` monitors that can show a clock
+    /// (the second one has own settings in the test).
+    fn many_monitors(count: usize) -> Vec<MonitorEntry> {
+        let mut list = vec![monitors()[0].clone()];
         for (label, instance) in [
             ("DELL U2723QE (3840 x 2160)", "b"),
             ("DELL U2723QE (2560 x 1440)", "c"),
-        ] {
+            ("DELL U2723QE (1920 x 1080)", "d"),
+        ]
+        .into_iter()
+        .take(count.saturating_sub(1))
+        {
             list.push(MonitorEntry {
                 label: label.into(),
                 model: "del4321".into(),
@@ -908,8 +1043,7 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        // Bottom margin of the central panel.
-        state.content_bottom + 8.0
+        state.needed_height()
     }
 
     #[test]
@@ -924,7 +1058,10 @@ mod tests {
         // Segoe UI. With Segoe UI (Windows) the factor is 1.
         let factor = if cfg!(windows) { 1.0 } else { 1.330 / 1.164 };
         let mut state = state();
-        state.monitors = many_monitors();
+        // The default size is for four monitors (user decision 2026-12-16).
+        // With more, the window grows at start (test
+        // `window_grows_at_start_for_more_monitors`).
+        state.monitors = many_monitors(4);
         // Settings that make each tab as high as it gets: own settings for
         // one monitor, a custom time format (note under "Show seconds"),
         // both format warnings, a font that is not installed, favorites.
@@ -946,11 +1083,17 @@ mod tests {
         });
         let mut highest = (0.0, String::new());
         for (tab, _) in TABS {
-            for target in [Target::Defaults, Target::Monitor(0), Target::Monitor(2)] {
+            for target in [Target::Defaults, Target::Monitor(0), Target::Monitor(1)] {
                 state.tab = tab;
                 state.target = target;
                 let height = needed_height(&ctx, &mut state) * factor;
-                eprintln!("{tab:?} {target:?}: {height:.0}");
+                // DejaVu Sans is wider than Segoe UI: no factor for the width.
+                let width = state.content_right + 8.0;
+                eprintln!("{tab:?} {target:?}: {width:.0} x {height:.0}");
+                assert!(
+                    width <= WINDOW_SIZE[0],
+                    "{tab:?} {target:?} needs {width:.0} points width"
+                );
                 if height > highest.0 {
                     highest = (height, format!("{tab:?} {target:?}"));
                 }
@@ -1025,13 +1168,89 @@ mod tests {
         );
     }
 
+    /// Top edge of the first drawn text with these exact words.
+    fn text_top(output: &egui::FullOutput, words: &str) -> Option<f32> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos.y),
+                _ => None,
+            })
+    }
+
     #[test]
-    fn tab_order_is_system_format_position_appearance() {
+    fn system_tab_shows_general_monitors_about_in_this_order() {
+        // User decisions 2026-12-16: General first. Always on top and hide on
+        // full-screen per monitor.
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.tab = Tab::System;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                WINDOW_SIZE.into(),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input.clone(), |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(input, |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
+        assert!(top("General") < top("Monitors"));
+        assert!(top("Monitors") < top("About"));
+        assert!(top("Always on top") > top("Monitors"));
+        assert!(top("Hide on full-screen") > top("Always on top"));
+        for (text, _) in ABOUT_LINKS {
+            assert!(top(text) > top("About"));
+        }
+    }
+
+    #[test]
+    fn window_grows_at_start_for_more_monitors() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.tab = Tab::System;
+        state.monitors = many_monitors(4);
+        let four = needed_height(&ctx, &mut state);
+        assert_eq!(start_height(four, 1440.0), None);
+        let mut six = many_monitors(4);
+        for i in 0..2 {
+            let mut extra = six[1].clone();
+            extra.instance = format!("x{i}");
+            six.push(extra);
+        }
+        state.monitors = six;
+        let six = needed_height(&ctx, &mut state);
+        assert!(six > WINDOW_SIZE[1]);
+        assert_eq!(start_height(six, 1440.0), Some(six));
+        // Never higher than the screen allows.
+        assert_eq!(start_height(six, 720.0), Some(640.0));
+        assert_eq!(start_height(900.0, 1000.0), Some(900.0));
+        assert_eq!(start_height(2000.0, 1080.0), Some(1000.0));
+        // Small screen (for example 1080p at 150 %): lower than the default.
+        assert_eq!(start_height(600.0, 700.0), Some(620.0));
+        assert_eq!(start_height(600.0, 100.0), Some(MIN_WINDOW_SIZE[1]));
+    }
+
+    #[test]
+    fn tab_order_is_system_format_appearance_position() {
         let order: Vec<Tab> = TABS.iter().map(|(tab, _)| *tab).collect();
         assert_eq!(
             order,
-            [Tab::System, Tab::Format, Tab::Position, Tab::Appearance]
+            [Tab::System, Tab::Format, Tab::Appearance, Tab::Position]
         );
+        let buttons: Vec<Tab> = EDIT_BUTTONS.iter().map(|(tab, _)| *tab).collect();
+        assert_eq!(buttons, order[1..]);
         assert_eq!(TABS[0].1, "System");
     }
 

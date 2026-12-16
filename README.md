@@ -1,14 +1,18 @@
-# WindowsClock
+# SideClock
 
 A small clock overlay for Windows 11. It shows a clock that is always visible on the
 monitors you select, and on no other monitor.
 
-Status: early development. Build M2 shows a clock on the monitors you select, has a tray icon with a menu, and can hide the clock for full-screen applications. Appearance and format settings come in later builds.
+Status: early development. The clock shows on the monitors you select, has a tray icon with a
+menu, can hide for full-screen applications, and has a settings window for position, appearance,
+and date and time formats, for all monitors or per monitor. Start at sign-in comes in a later build.
+
+The program file is `SideClock.exe`. Settings and the log are in `%LOCALAPPDATA%\SideClock`.
 
 ## Why
 
 Windows 11 applies taskbar auto-hide to all monitors. If you hide the taskbar to protect an
-OLED monitor from burn-in, the clock on your other monitors is hidden too. WindowsClock gives
+OLED monitor from burn-in, the clock on your other monitors is hidden too. SideClock gives
 a clock on the monitors you select, and it never draws on the others.
 
 ## Technology

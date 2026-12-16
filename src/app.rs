@@ -11,11 +11,11 @@ use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-const TITLE: &str = "WindowsClock";
+const TITLE: &str = "SideClock";
 const MENU_EXIT: usize = 1;
 const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
-const MENU_FULLSCREEN: usize = 4;
+// Id 4 was the full-screen option for all clocks (per monitor since M4f).
 const MENU_DETAILED_LOG: usize = 5;
 const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
@@ -35,6 +35,9 @@ const DETAILED_LOG_AT_START: bool = true;
 struct Clock {
     /// Runtime key of the monitor of this window.
     key: String,
+    /// Desktop-only clock (FR-11a): behind all windows. A change of this
+    /// choice makes a new window.
+    desktop_only: bool,
     window: ClockWindow,
     /// True while a full-screen application is below the clock.
     hidden_for_fullscreen: bool,
@@ -100,12 +103,12 @@ pub fn run() {
         return;
     }
 
-    logging::init(config::data_dir().join("windowsclock.log"));
+    logging::init(config::data_dir().join("sideclock.log"));
     log(&format!("start: {}", buildinfo::summary()));
 
     if let Err(error) = win::init(handle_event) {
         log(&format!("start failed: {error}"));
-        win::message_box(TITLE, &format!("WindowsClock cannot start.\n\n{error}"));
+        win::message_box(TITLE, &format!("SideClock cannot start.\n\n{error}"));
         return;
     }
 
@@ -186,6 +189,9 @@ fn handle_event(event: Event) {
                 }
             });
         }
+        Event::Foreground => {
+            with_app(|app| app.place_desktop_clocks("foreground change"));
+        }
         Event::Menu => show_menu(),
         Event::Select => ask_selection(),
         Event::SettingsChanged => {
@@ -222,7 +228,7 @@ fn show_menu() {
                 log(&format!("settings window: {error}"));
                 win::message_box(
                     TITLE,
-                    &format!("WindowsClock cannot open the settings.\n\n{error}"),
+                    &format!("SideClock cannot open the settings.\n\n{error}"),
                 );
             }
         }
@@ -256,17 +262,6 @@ fn show_menu() {
                     clock.last_report.clear();
                 }
                 app.update_fullscreen();
-            });
-        }
-        MENU_FULLSCREEN => {
-            with_app(|app| {
-                app.config.hide_on_fullscreen = !app.config.hide_on_fullscreen;
-                log(&format!(
-                    "option: hide for full-screen applications = {}",
-                    app.config.hide_on_fullscreen
-                ));
-                app.save();
-                app.rebuild();
             });
         }
         id if id >= MENU_MONITOR_BASE => {
@@ -311,7 +306,7 @@ fn ask_selection() {
         win::message_box(
             TITLE,
             "No monitor is selected, so no clock is shown.\n\n\
-             WindowsClock continues to run. To select a monitor, use the WindowsClock \
+             SideClock continues to run. To select a monitor, use the SideClock \
              icon in the notification area of the taskbar.",
         );
     }
@@ -353,6 +348,15 @@ impl App {
                 false
             }
         }
+    }
+
+    /// True if the clock on this monitor is a desktop-only clock.
+    fn is_desktop_only(&self, monitor: &Monitor) -> bool {
+        self.config.is_desktop_only(
+            &monitor.model,
+            &monitor.instance,
+            monitors::count_model(&self.monitors, &monitor.model),
+        )
     }
 
     /// True if this connected monitor must show a clock.
@@ -403,11 +407,12 @@ impl App {
     fn rebuild(&mut self) {
         self.refresh_monitors();
 
-        let wanted: Vec<String> = self
+        // Monitor key and desktop-only choice of each clock that must exist.
+        let wanted: Vec<(String, bool)> = self
             .monitors
             .iter()
             .filter(|m| self.is_selected(m))
-            .map(|m| m.runtime_key())
+            .map(|m| (m.runtime_key(), self.is_desktop_only(m)))
             .collect();
 
         // Directly after a monitor is connected, Windows sometimes has no
@@ -425,16 +430,19 @@ impl App {
             self.retries = 0;
         }
 
-        // Remove windows of monitors that are gone or not selected.
-        // Dropping a window destroys it.
-        self.clocks.retain(|clock| wanted.contains(&clock.key));
+        // Remove windows of monitors that are gone or not selected, and
+        // windows whose desktop-only choice changed. Dropping a window
+        // destroys it.
+        self.clocks
+            .retain(|clock| wanted.contains(&(clock.key.clone(), clock.desktop_only)));
 
         // Add windows for newly wanted monitors.
-        for key in &wanted {
+        for (key, desktop_only) in &wanted {
             if !self.clocks.iter().any(|clock| clock.key == *key) {
-                match ClockWindow::create() {
+                match ClockWindow::create(*desktop_only) {
                     Ok(window) => self.clocks.push(Clock {
                         key: key.clone(),
+                        desktop_only: *desktop_only,
                         window,
                         hidden_for_fullscreen: false,
                         last_report: String::new(),
@@ -464,17 +472,37 @@ impl App {
             win::set_keep_front_timer(false);
             return false;
         }
-        let hide_option = self.config.hide_on_fullscreen;
         let windows = win::visible_windows();
         for clock in &mut self.clocks {
             let Some(monitor) = self.monitors.iter().find(|m| m.runtime_key() == clock.key) else {
                 continue;
             };
-            let settings = self.config.clock_settings(
-                &monitor.model,
-                &monitor.instance,
-                monitors::count_model(&self.monitors, &monitor.model),
-            );
+            if clock.desktop_only {
+                // All windows cover a desktop-only clock, full-screen windows
+                // too. No hide is necessary. Put it in front of the desktop
+                // again (after "Show desktop" or a click on the desktop).
+                if clock.hidden_for_fullscreen {
+                    clock.hidden_for_fullscreen = false;
+                    changed = true;
+                }
+                clock.keep_above = None;
+                clock.detected = None;
+                if let Some(text) = clock.window.place_above_desktop() {
+                    log(&format!(
+                        "desktop only on {}: {text} (check each second)",
+                        monitor.name
+                    ));
+                }
+                continue;
+            }
+            let same_model = monitors::count_model(&self.monitors, &monitor.model);
+            let settings =
+                self.config
+                    .clock_settings(&monitor.model, &monitor.instance, same_model);
+            // Per monitor (user decision 2026-12-16).
+            let hide_option =
+                self.config
+                    .is_hide_on_fullscreen(&monitor.model, &monitor.instance, same_model);
             let point = win::clock_point(monitor.rect, monitor.dpi, &settings);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = hide_option && found.is_some();
@@ -556,6 +584,22 @@ impl App {
         changed
     }
 
+    /// Put each desktop-only clock back in front of the desktop if a window
+    /// change moved it. A line in the log for each move (RELEASE TO-DO:
+    /// decide if this line stays, after the M4e test).
+    fn place_desktop_clocks(&self, trigger: &str) {
+        for clock in self.clocks.iter().filter(|c| c.desktop_only) {
+            if let Some(text) = clock.window.place_above_desktop() {
+                let name = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.runtime_key() == clock.key)
+                    .map_or("?", |m| m.name.as_str());
+                log(&format!("desktop only on {name}: {text} ({trigger})"));
+            }
+        }
+    }
+
     /// Write format problems to the log one time (until they change).
     fn log_format_problems(&mut self, problems: Vec<String>) {
         let mut problems = problems;
@@ -630,7 +674,7 @@ impl App {
                 log(&format!("cannot save settings: {error}"));
                 win::message_box(
                     TITLE,
-                    &format!("WindowsClock cannot save the settings.\n\n{error}"),
+                    &format!("SideClock cannot save the settings.\n\n{error}"),
                 );
             }
         }
@@ -705,13 +749,6 @@ impl App {
             separator: false,
         });
         items.push(separator());
-        items.push(MenuItem {
-            id: MENU_FULLSCREEN,
-            label: "Hide clock for full-screen applications".into(),
-            checked: self.config.hide_on_fullscreen,
-            enabled: true,
-            separator: false,
-        });
         items.push(MenuItem {
             id: MENU_DETAILED_LOG,
             label: "Detailed log (until exit)".into(),
@@ -807,6 +844,12 @@ fn describe_config(c: &Config) -> String {
         describe_settings(&c.defaults)
     )];
     for m in &c.monitors {
+        if m.desktop_only {
+            parts.push(format!("{} not always on top", m.name));
+        }
+        if !m.hide_on_fullscreen {
+            parts.push(format!("{} not hidden on full-screen", m.name));
+        }
         if let Some(own) = &m.custom {
             parts.push(format!(
                 "{} own settings = {}",
@@ -838,6 +881,17 @@ fn describe_changes(old: &Config, new: &Config) -> String {
         if before.map(|b| b.enabled) != Some(m.enabled) {
             parts.push(format!("show clock on {} = {}", m.name, m.enabled));
         }
+        if before.map_or(m.desktop_only, |b| b.desktop_only != m.desktop_only) {
+            parts.push(format!("always on top on {} = {}", m.name, !m.desktop_only));
+        }
+        if before.map_or(!m.hide_on_fullscreen, |b| {
+            b.hide_on_fullscreen != m.hide_on_fullscreen
+        }) {
+            parts.push(format!(
+                "hide on full-screen on {} = {}",
+                m.name, m.hide_on_fullscreen
+            ));
+        }
         if before.map(|b| &b.custom) != Some(&m.custom) {
             match &m.custom {
                 Some(c) => parts.push(format!(
@@ -854,9 +908,6 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             "favorite fonts = {}",
             new.favorite_fonts.join(", ")
         ));
-    }
-    if old.hide_on_fullscreen != new.hide_on_fullscreen {
-        parts.push(format!("hide for full-screen = {}", new.hide_on_fullscreen));
     }
     if parts.is_empty() {
         "other".into()

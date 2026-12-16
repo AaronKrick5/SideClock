@@ -128,8 +128,9 @@ pub fn combine(raw: &[RawMonitor], targets: &[DisplayTarget]) -> Vec<Monitor> {
             }
         })
         .collect();
-    // Same order each time: left to right, then top to bottom.
-    list.sort_by_key(|m| (m.rect.left, m.rect.top));
+    // Same order each time: the main monitor first (user decision
+    // 2026-12-16), then left to right, then top to bottom.
+    list.sort_by_key(|m| (!m.primary, m.rect.left, m.rect.top));
     list
 }
 
@@ -226,8 +227,14 @@ mod tests {
     }
 
     #[test]
-    fn order_is_left_to_right() {
+    fn other_monitors_are_left_to_right() {
         let raw = vec![
+            RawMonitor {
+                gdi_name: "C".into(),
+                rect: rect(100, 100),
+                dpi: 96,
+                primary: false,
+            },
             RawMonitor {
                 gdi_name: "B".into(),
                 rect: rect(0, 100),
@@ -242,6 +249,38 @@ mod tests {
             },
         ];
         let list = combine(&raw, &[]);
-        assert_eq!(list[0].name, "A");
+        let names: Vec<&str> = list.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["B", "A", "C"]);
+    }
+
+    #[test]
+    fn main_monitor_is_first() {
+        let raw = vec![
+            RawMonitor {
+                gdi_name: r"\\.\DISPLAY2".into(),
+                rect: Rect {
+                    left: -3440,
+                    top: 0,
+                    right: 0,
+                    bottom: 1440,
+                },
+                dpi: 96,
+                primary: false,
+            },
+            RawMonitor {
+                gdi_name: r"\\.\DISPLAY1".into(),
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 3840,
+                    bottom: 2160,
+                },
+                dpi: 144,
+                primary: true,
+            },
+        ];
+        let list = combine(&raw, &[]);
+        assert!(list[0].primary);
+        assert_eq!(list[1].rect.left, -3440);
     }
 }
