@@ -24,6 +24,7 @@ use windows::Win32::Foundation::{
     COLORREF, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME,
     WPARAM,
 };
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Globalization::{
     DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
     TIME_NOSECONDS,
@@ -38,7 +39,16 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
+    GetProcessHandleCount, WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -67,6 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, WM_CLOSE};
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 // ---------------------------------------------------------------------------
@@ -95,6 +106,10 @@ pub enum Event {
     /// A different window is now in the foreground (for example after a
     /// click on the desktop). Desktop-only clocks check their place.
     Foreground,
+    /// The program was started a second time: open the settings window.
+    OpenSettings,
+    /// Time for the hourly health line in the log.
+    Health,
 }
 
 type Handler = fn(Event);
@@ -111,6 +126,9 @@ const TIMER_REBUILD: usize = 2;
 const TIMER_RETRY: usize = 3;
 const TIMER_FULLSCREEN: usize = 4;
 const TIMER_KEEP_FRONT: usize = 5;
+const TIMER_HEALTH: usize = 6;
+/// One health line in the log each hour (user decision 2026-12-16).
+const HEALTH_MS: u32 = 3_600_000;
 /// Time between the small checks that keep a clock in front of an "always on
 /// top" full-screen window. Short, because some programs (PotPlayer at play
 /// and pause) move their window in front again.
@@ -127,6 +145,7 @@ const WM_APP_SELECT: u32 = WM_APP + 2;
 const WM_APP_REBUILD: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 4;
 const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 5;
+const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 6;
 
 /// Identifier of the tray icon of this program.
 const TRAY_ICON_ID: u32 = 1;
@@ -151,21 +170,6 @@ fn dispatch(event: Event) {
 // ---------------------------------------------------------------------------
 // Start, message loop, stop
 // ---------------------------------------------------------------------------
-
-/// If the program already runs for this user, tell it to ask for the monitor
-/// selection. Returns true if a running program was found.
-pub fn notify_existing_instance() -> bool {
-    // SAFETY: the class name is a valid static string. The window name is null.
-    let found = unsafe { FindWindowW(CONTROLLER_CLASS, PCWSTR::null()) };
-    match found {
-        Ok(hwnd) if !hwnd.0.is_null() => {
-            // SAFETY: posting a message with no pointers to a window handle is safe.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_SELECT, WPARAM(0), LPARAM(0)) };
-            true
-        }
-        _ => false,
-    }
-}
 
 /// Names of the installed fonts, sorted, without the vertical fonts
 /// (names that start with `@`).
@@ -313,7 +317,12 @@ pub fn init(handler: Handler) -> Result<(), String> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CONTROLLER_CLASS,
-            w!("SideClock"),
+            // The title tells a second start which version and program file
+            // run (build M5).
+            &HSTRING::from(crate::instance::controller_title(
+                crate::buildinfo::VERSION,
+                &exe_text(),
+            )),
             WS_POPUP,
             0,
             0,
@@ -479,6 +488,14 @@ unsafe extern "system" fn controller_proc(
         }
         WM_APP_SELECT => {
             dispatch(Event::Select);
+            LRESULT(0)
+        }
+        WM_APP_OPEN_SETTINGS => {
+            dispatch(Event::OpenSettings);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_HEALTH => {
+            dispatch(Event::Health);
             LRESULT(0)
         }
         WM_APP_SETTINGS_CHANGED => {
@@ -1722,4 +1739,272 @@ impl Drop for ClockWindow {
         // SAFETY: the handle was created by `create` on this thread.
         let _ = unsafe { DestroyWindow(hwnd_from(self.hwnd)) };
     }
+}
+
+// ---------------------------------------------------------------------------
+// One running program, start at sign-in, health (build M5)
+// ---------------------------------------------------------------------------
+
+/// Name of the lock that only one clock program of this user can hold.
+const INSTANCE_MUTEX: PCWSTR = w!("Local\\SideClock.Running");
+
+/// Handle of the lock. Held until the program ends; Windows then releases it.
+static INSTANCE: AtomicIsize = AtomicIsize::new(0);
+
+/// Result of `acquire_instance`.
+pub enum InstanceLock {
+    /// This program is the one running clock program.
+    Acquired {
+        /// The program that held the lock before ended without "Exit"
+        /// (error or restart).
+        previous_ended_without_exit: bool,
+    },
+    /// Another clock program holds the lock.
+    Busy,
+}
+
+/// Take the lock of the one running clock program. Waits up to `wait_ms`
+/// (after a self-restart the old program can still be ending).
+pub fn acquire_instance(wait_ms: u32) -> Result<InstanceLock, String> {
+    let mut handle = INSTANCE.load(Ordering::Relaxed);
+    if handle == 0 {
+        // SAFETY: valid name; no security attributes. The handle is kept.
+        let created = unsafe { CreateMutexW(None, false, INSTANCE_MUTEX) }
+            .map_err(|e| format!("cannot create the program lock: {e}"))?;
+        handle = created.0 as isize;
+        INSTANCE.store(handle, Ordering::Relaxed);
+    }
+    // SAFETY: valid handle from CreateMutexW.
+    let result = unsafe { WaitForSingleObject(HANDLE(handle as *mut c_void), wait_ms) };
+    Ok(if result == WAIT_OBJECT_0 {
+        InstanceLock::Acquired {
+            previous_ended_without_exit: false,
+        }
+    } else if result == WAIT_ABANDONED {
+        InstanceLock::Acquired {
+            previous_ended_without_exit: true,
+        }
+    } else {
+        InstanceLock::Busy
+    })
+}
+
+/// Full path of this program file.
+pub fn exe_text() -> String {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+fn running_controller() -> Option<HWND> {
+    // SAFETY: valid class name, no window name.
+    unsafe { FindWindowW(CONTROLLER_CLASS, PCWSTR::null()) }
+        .ok()
+        .filter(|h| !h.0.is_null())
+}
+
+/// Title of the controller window of the running clock program, if one runs.
+pub fn running_controller_title() -> Option<String> {
+    let hwnd = running_controller()?;
+    let mut buffer = [0u16; 1024];
+    // SAFETY: valid window handle and buffer.
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) }.max(0) as usize;
+    Some(wide_to_string(&buffer[..length]))
+}
+
+/// Ask the running clock program to open its settings window.
+pub fn open_settings_in_running() -> bool {
+    running_controller().is_some_and(|hwnd| {
+        // SAFETY: posting a message with no pointers is safe.
+        unsafe { PostMessageW(Some(hwnd), WM_APP_OPEN_SETTINGS, WPARAM(0), LPARAM(0)) }.is_ok()
+    })
+}
+
+/// Ask the running clock program to start the initial setup.
+pub fn start_initial_setup_in_running() -> bool {
+    running_controller().is_some_and(|hwnd| {
+        // SAFETY: posting a message with no pointers is safe.
+        unsafe { PostMessageW(Some(hwnd), WM_APP_SELECT, WPARAM(0), LPARAM(0)) }.is_ok()
+    })
+}
+
+/// Ask the running clock program to end (same as "Exit"). Works also with
+/// builds before M5. Returns true when it ended within `wait_ms`.
+pub fn close_running(wait_ms: u32) -> bool {
+    let Some(hwnd) = running_controller() else {
+        return true;
+    };
+    // SAFETY: posting a message with no pointers is safe.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    let steps = wait_ms / 100;
+    for _ in 0..steps {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if running_controller().is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Wait up to `wait_ms` for the controller window of a program that is
+/// still starting. Returns its title.
+pub fn wait_running_controller_title(wait_ms: u32) -> Option<String> {
+    for _ in 0..wait_ms / 100 {
+        if let Some(title) = running_controller_title() {
+            return Some(title);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    running_controller_title()
+}
+
+/// Start the hourly `Event::Health`.
+pub fn start_health_timer() {
+    if let Some(hwnd) = controller() {
+        // SAFETY: valid window handle, no callback function.
+        unsafe { SetTimer(Some(hwnd), TIMER_HEALTH, HEALTH_MS, None) };
+    }
+}
+
+/// Memory and handle counts of this program.
+pub fn health() -> crate::instance::Health {
+    // SAFETY: the pseudo handle of this process; pointers to local values.
+    unsafe {
+        let process = GetCurrentProcess();
+        let mut memory = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        let size = memory.cb;
+        let _ = GetProcessMemoryInfo(process, &mut memory, size);
+        let mut handles = 0u32;
+        let _ = GetProcessHandleCount(process, &mut handles);
+        crate::instance::Health {
+            working_set: memory.WorkingSetSize as u64,
+            private: memory.PagefileUsage as u64,
+            gdi_objects: GetGuiResources(process, GR_GDIOBJECTS),
+            user_objects: GetGuiResources(process, GR_USEROBJECTS),
+            handles,
+        }
+    }
+}
+
+/// Registry key of the programs that start at sign-in (this user only).
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Task Manager "Startup apps" on/off values.
+const APPROVED_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+const RUN_VALUE: PCWSTR = w!("SideClock");
+
+/// Text of the "Run" entry of SideClock, if it exists.
+fn run_value() -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: valid key and value names; buffer and size are local values.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            Some(&mut bytes as *mut u32),
+        )
+    };
+    (result == ERROR_SUCCESS).then(|| {
+        let chars = (bytes as usize / 2).min(buffer.len());
+        wide_to_string(&buffer[..chars])
+            .trim_end_matches('\0')
+            .to_string()
+    })
+}
+
+fn turned_off_in_task_manager() -> bool {
+    let mut data = [0u8; 16];
+    let mut bytes = data.len() as u32;
+    // SAFETY: valid key and value names; buffer and size are local values.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(data.as_mut_ptr() as *mut c_void),
+            Some(&mut bytes as *mut u32),
+        )
+    };
+    result == ERROR_SUCCESS
+        && crate::instance::turned_off_in_task_manager(&data[..(bytes as usize).min(data.len())])
+}
+
+/// Current state of the start at sign-in (FR-28).
+pub fn start_at_sign_in() -> crate::instance::StartAtSignIn {
+    use crate::instance::StartAtSignIn;
+    if run_value().is_none() {
+        StartAtSignIn::Off
+    } else if turned_off_in_task_manager() {
+        StartAtSignIn::OffInTaskManager
+    } else {
+        StartAtSignIn::On
+    }
+}
+
+fn write_run_value() -> Result<(), String> {
+    let command = crate::instance::run_command(&exe_text());
+    let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: valid key and value names; the data lives until the call returns.
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_VALUE,
+            REG_SZ.0,
+            Some(wide.as_ptr() as *const c_void),
+            (wide.len() * 2) as u32,
+        )
+    };
+    if result == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot write the sign-in entry (error {})",
+            result.0
+        ))
+    }
+}
+
+/// Turn the start at sign-in on or off. On also clears a Task Manager "off",
+/// because the user asked for it here.
+pub fn set_start_at_sign_in(on: bool) -> Result<(), String> {
+    if on {
+        write_run_value()?;
+        // SAFETY: valid key and value names. A missing value is no problem.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED_KEY, RUN_VALUE) };
+        Ok(())
+    } else {
+        // SAFETY: valid key and value names.
+        let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) };
+        if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!(
+                "cannot remove the sign-in entry (error {})",
+                result.0
+            ))
+        }
+    }
+}
+
+/// If the start at sign-in is set up for a different program file (the
+/// file was moved), point it to this file. Returns the old entry text if it
+/// changed. The Task Manager on/off value stays as it is.
+pub fn update_start_at_sign_in_path() -> Option<String> {
+    let old = run_value()?;
+    let wanted = crate::instance::run_command(&exe_text());
+    if old.eq_ignore_ascii_case(&wanted) {
+        return None;
+    }
+    write_run_value().ok().map(|()| old)
 }

@@ -87,9 +87,103 @@ pub fn clock_icon_rgba(size: usize) -> Vec<u8> {
     bytes
 }
 
+/// Sizes in the icon file of the program (Explorer, Task Manager, Start).
+pub const FILE_SIZES: [usize; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+
+/// The icon as an `.ico` file with all `FILE_SIZES`, for the program file
+/// resource. Used by `build.rs` (the build step); not by the program.
+/// Each image is a 32-bit bitmap with straight alpha, rows from the bottom.
+#[allow(dead_code)]
+pub fn ico_file() -> Vec<u8> {
+    let images: Vec<Vec<u8>> = FILE_SIZES.iter().map(|&s| ico_image(s)).collect();
+    let mut out = Vec::new();
+    // Header: reserved, type 1 (icon), number of images.
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * images.len();
+    for (&size, image) in FILE_SIZES.iter().zip(&images) {
+        // Width and height: 0 means 256.
+        let side = if size >= 256 { 0 } else { size as u8 };
+        out.extend_from_slice(&[side, side, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(image.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += image.len();
+    }
+    for image in images {
+        out.extend_from_slice(&image);
+    }
+    out
+}
+
+/// One image of the icon file: bitmap header, pixels, and the 1-bit mask.
+fn ico_image(size: usize) -> Vec<u8> {
+    let rgba = clock_icon_rgba(size);
+    let mask_row = size.div_ceil(32) * 4;
+    let mut out = Vec::new();
+    // BITMAPINFOHEADER. The height counts the pixels and the mask.
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(size as i32).to_le_bytes());
+    out.extend_from_slice(&((size * 2) as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // no compression
+    out.extend_from_slice(&((size * size * 4 + mask_row * size) as u32).to_le_bytes());
+    out.extend_from_slice(&[0u8; 16]); // resolution and colors: not used
+    for row in (0..size).rev() {
+        for column in 0..size {
+            let i = (row * size + column) * 4;
+            // Blue, green, red, alpha.
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+        }
+    }
+    // The alpha channel decides; the mask is all zero.
+    out.resize(out.len() + mask_row * size, 0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ico_file_has_all_sizes_and_correct_offsets() {
+        let file = ico_file();
+        let u16_at = |i: usize| u16::from_le_bytes([file[i], file[i + 1]]);
+        let u32_at = |i: usize| u32::from_le_bytes(file[i..i + 4].try_into().unwrap());
+        assert_eq!(
+            (u16_at(0), u16_at(2), u16_at(4) as usize),
+            (0, 1, FILE_SIZES.len())
+        );
+        let mut expected_offset = 6 + 16 * FILE_SIZES.len();
+        for (n, &size) in FILE_SIZES.iter().enumerate() {
+            let entry = 6 + 16 * n;
+            let side = if size == 256 { 0 } else { size as u8 };
+            assert_eq!(file[entry], side);
+            let length = u32_at(entry + 8) as usize;
+            assert_eq!(u32_at(entry + 12) as usize, expected_offset);
+            // Pixels plus mask rows of 4-byte steps.
+            assert_eq!(length, 40 + size * size * 4 + size.div_ceil(32) * 4 * size);
+            // Bitmap header: width, double height, 32 bits.
+            let image = expected_offset;
+            assert_eq!(u32_at(image), 40);
+            assert_eq!(u32_at(image + 4) as usize, size);
+            assert_eq!(u32_at(image + 8) as usize, size * 2);
+            expected_offset += length;
+        }
+        assert_eq!(file.len(), expected_offset);
+    }
+
+    #[test]
+    fn ico_center_pixel_is_opaque_and_corner_transparent() {
+        let image = ico_image(32);
+        // Bottom row first: the first pixel is the bottom-left corner.
+        assert_eq!(image[40 + 3], 0);
+        let center = 40 + (16 * 32 + 16) * 4;
+        assert_eq!(image[center + 3], 255);
+    }
 
     #[test]
     fn icon_has_the_correct_size() {
