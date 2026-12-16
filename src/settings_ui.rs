@@ -91,6 +91,8 @@ pub struct SettingsState {
     start_at_sign_in: Option<StartAtSignIn>,
     /// The user changed the start at sign-in checkbox: the new value.
     sign_in_request: Option<bool>,
+    /// The user clicked "Initial setup".
+    setup_request: bool,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -165,6 +167,7 @@ impl SettingsState {
             open_requests: Vec::new(),
             start_at_sign_in: None,
             sign_in_request: None,
+            setup_request: false,
             text_hex: String::new(),
             background_hex: String::new(),
         }
@@ -185,6 +188,11 @@ impl SettingsState {
     /// The new value if the user changed the start at sign-in checkbox.
     pub fn take_sign_in_request(&mut self) -> Option<bool> {
         self.sign_in_request.take()
+    }
+
+    /// True once after the user clicked "Initial setup".
+    pub fn take_setup_request(&mut self) -> bool {
+        std::mem::take(&mut self.setup_request)
     }
 
     /// Web addresses that the user clicked since the last call.
@@ -255,9 +263,19 @@ impl SettingsState {
     }
 
     fn monitors_section(&mut self, ui: &mut Ui) {
-        ui.heading("Monitors");
-        ui.label("Select the monitors that show a clock. Changes apply at once.");
-        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.heading("Monitors")
+                .on_hover_text("Changes apply at once.");
+            ui.add_space(16.0);
+            if ui
+                .button("Initial setup...")
+                .on_hover_text(SETUP_HELP)
+                .clicked()
+            {
+                self.setup_request = true;
+            }
+        });
+        ui.add_space(4.0);
         if self.monitors.is_empty() {
             ui.label("Windows reports no monitors.");
         }
@@ -699,6 +717,8 @@ impl SettingsState {
         {
             self.sign_in_request = Some(on);
         }
+        ui.checkbox(&mut self.config.developer_log, "Developer logs")
+            .on_hover_text(DEVELOPER_LOG_HELP);
     }
 }
 
@@ -711,6 +731,14 @@ fn format_field_id(kind: &str, target: Target) -> egui::Id {
 /// Hover text of the "Start at sign-in" checkbox.
 const SIGN_IN_HELP: &str = "SideClock starts when you sign in to Windows. You can also turn \
 this off in Task Manager > Startup apps.";
+
+/// Hover text of the "Developer logs" checkbox.
+const DEVELOPER_LOG_HELP: &str = "Writes many more lines to the log file, to find the cause \
+of a problem (full-screen check, clock placement). Off for normal use.";
+
+/// Hover text of the "Initial setup" button.
+const SETUP_HELP: &str = "Asks the first-start questions again: a clock on each monitor \
+(yes or no), then the start at sign-in.";
 
 /// Hover text of the "Always on top" checkbox.
 const ON_TOP_HELP: &str = "On: the clock is in front of all windows (below the taskbar). \
@@ -1241,6 +1269,8 @@ mod tests {
         output.textures_delta.clear();
         let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
         assert!(top("Start at sign-in") > top("General"));
+        assert!(top("Developer logs") > top("Start at sign-in"));
+        assert!(top("Initial setup...") >= top("Monitors") - 4.0);
         assert!(top("General") < top("Monitors"));
         assert!(top("Monitors") < top("About"));
         assert!(top("Always on top") > top("Monitors"));

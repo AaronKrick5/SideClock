@@ -260,6 +260,10 @@ pub struct Config {
     /// Fonts that the user marked as favorites in the settings window.
     #[serde(default)]
     pub favorite_fonts: Vec<String>,
+    /// Detailed log lines for problem analysis (full-screen check, desktop
+    /// placement). Off by default (user decision 2026-12-16).
+    #[serde(default)]
+    pub developer_log: bool,
     /// Default settings for all clocks (FR-23). A monitor can have its own.
     #[serde(default)]
     pub defaults: ClockSettings,
@@ -338,6 +342,7 @@ impl Default for Config {
         Config {
             version: CURRENT_VERSION,
             favorite_fonts: Vec::new(),
+            developer_log: false,
             defaults: ClockSettings::default(),
             monitors: Vec::new(),
         }

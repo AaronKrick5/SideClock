@@ -1820,6 +1820,14 @@ pub fn open_settings_in_running() -> bool {
     })
 }
 
+/// Ask the running clock program to start the initial setup.
+pub fn start_initial_setup_in_running() -> bool {
+    running_controller().is_some_and(|hwnd| {
+        // SAFETY: posting a message with no pointers is safe.
+        unsafe { PostMessageW(Some(hwnd), WM_APP_SELECT, WPARAM(0), LPARAM(0)) }.is_ok()
+    })
+}
+
 /// Ask the running clock program to end (same as "Exit"). Works also with
 /// builds before M5. Returns true when it ended within `wait_ms`.
 pub fn close_running(wait_ms: u32) -> bool {

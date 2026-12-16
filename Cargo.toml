@@ -1,6 +1,6 @@
 [package]
 name = "sideclock"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "MIT"
 description = "A clock overlay for Windows 11 that shows only on the monitors you select."
@@ -40,6 +40,11 @@ windows = { version = "0.101", features = [
 # Settings window frame: native window and OpenGL drawing. Loaded only in the
 # settings process (FR-26). No wgpu, no web, no built-in fonts.
 eframe = { version = "0.38", default-features = false, features = ["glow"] }
+
+# Build step on Windows: icon and version information in the program file
+# (build M5b). Not part of the program.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 opt-level = "s"

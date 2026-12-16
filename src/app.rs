@@ -14,10 +14,10 @@ use std::path::PathBuf;
 
 const TITLE: &str = "SideClock";
 const MENU_EXIT: usize = 1;
-const MENU_SELECT: usize = 2;
+// Id 2 was "Ask for each monitor" (Settings > System > Initial setup since M5b).
 const MENU_HEADER: usize = 3;
 // Id 4 was the full-screen option for all clocks (per monitor since M4f).
-const MENU_DETAILED_LOG: usize = 5;
+// Id 5 was the detailed log (Settings > System > General > Developer logs since M5b).
 const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
 const MENU_SETTINGS: usize = 8;
@@ -25,17 +25,6 @@ const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
 const MAX_RETRIES: u32 = 30;
-/// State of the detailed full-screen log at program start. The option is
-/// never saved; the menu can change it until exit.
-/// DEVELOPMENT: on (user decision 2026-12-15).
-/// RELEASE TO-DO: set to false before the public release (user decision
-/// 2026-12-15: off by default for users).
-const DETAILED_LOG_AT_START: bool = true;
-
-/// DEVELOPMENT: a menu item that makes an internal error, to test the
-/// self-restart (build M5). RELEASE TO-DO: set to false.
-const TEST_ERROR_MENU: bool = true;
-const MENU_TEST_ERROR: usize = 9;
 
 /// One clock window and its state.
 struct Clock {
@@ -66,15 +55,9 @@ struct App {
     retries: u32,
     /// Last monitor list that was written to the log.
     logged_layout: String,
-    /// Detailed log of the full-screen check. Always off at program start
-    /// and never saved: the user must turn it on in the menu each time.
-    detailed_log: bool,
     /// Last custom format problem written to the log, so that the same
     /// problem is written only one time.
     logged_format_problem: String,
-    /// First start: ask about the start at sign-in after the monitor
-    /// selection (user decision 2026-12-16).
-    ask_start_at_sign_in: bool,
     /// Start time of this program, for the health line.
     started: std::time::Instant,
 }
@@ -90,6 +73,9 @@ fn log(text: &str) {
 /// Wait for the old program after a self-restart, and for the other program
 /// after "close it and start this one".
 const RESTART_WAIT_MS: u32 = 10_000;
+
+/// True after the first internal error of this program.
+static PANIC_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Name of the file with the times of the last self-restarts.
 const RESTART_FILE: &str = "restarts.txt";
@@ -136,6 +122,15 @@ fn second_start() -> bool {
 /// the new program waits for that.
 fn set_panic_handler() {
     std::panic::set_hook(Box::new(|info| {
+        // A panic inside a Windows callback is followed by a second panic
+        // ("cannot unwind") before the program stops. Only the first one
+        // counts and restarts (M5a test: one error gave two restarts).
+        if PANIC_SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            log(&format!(
+                "internal error (follow-up, no second restart): {info}"
+            ));
+            return;
+        }
         log(&format!("internal error: {info}"));
         let path = config::data_dir().join(RESTART_FILE);
         let history = std::fs::read_to_string(&path)
@@ -218,6 +213,11 @@ pub fn run(restarted: bool) {
         Ok(win::InstanceLock::Busy) => {
             // The running clock program owns the log size check.
             logging::init_shared(log_path.clone());
+            if restarted {
+                // Another SideClock runs (for example a second restart).
+                log("start: restart not needed, a SideClock already runs");
+                return;
+            }
             if !second_start() {
                 return;
             }
@@ -299,9 +299,7 @@ pub fn run(restarted: bool) {
             clocks: Vec::new(),
             retries: 0,
             logged_layout: String::new(),
-            detailed_log: DETAILED_LOG_AT_START,
             logged_format_problem: String::new(),
-            ask_start_at_sign_in: first_start,
             started: std::time::Instant::now(),
         });
     });
@@ -386,7 +384,6 @@ fn show_menu() {
             log("exit selected in menu");
             win::quit();
         }
-        MENU_SELECT => ask_selection(),
         MENU_SETTINGS => open_settings_window("from menu"),
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
@@ -406,24 +403,6 @@ fn show_menu() {
                 app.arm_timer();
             });
         }
-        MENU_TEST_ERROR if TEST_ERROR_MENU => {
-            log("test: internal error from the menu");
-            panic!("test of the self-restart (development menu item)");
-        }
-        MENU_DETAILED_LOG => {
-            with_app(|app| {
-                app.detailed_log = !app.detailed_log;
-                log(&format!(
-                    "option: detailed full-screen log = {} (not saved)",
-                    app.detailed_log
-                ));
-                // Write the current state again when the log is turned on.
-                for clock in &mut app.clocks {
-                    clock.last_report.clear();
-                }
-                app.update_fullscreen();
-            });
-        }
         id if id >= MENU_MONITOR_BASE => {
             if let Some(monitor) = monitors.get(id - MENU_MONITOR_BASE) {
                 with_app(|app| {
@@ -437,7 +416,9 @@ fn show_menu() {
     }
 }
 
-/// Ask for each monitor if it gets a clock.
+/// Initial setup: at first start, and from the "Initial setup" button in the
+/// settings window (user decision 2026-12-16). Asks for each monitor if it
+/// gets a clock, then about the start at sign-in.
 fn ask_selection() {
     let Some(monitors) = with_app(|app| {
         app.refresh_monitors();
@@ -471,18 +452,17 @@ fn ask_selection() {
         );
     }
 
-    // First start: ask about the start at sign-in (user decision 2026-12-16).
-    let ask = with_app(|app| std::mem::take(&mut app.ask_start_at_sign_in)).unwrap_or(false);
-    if ask {
-        let yes = win::ask_yes_no(
-            TITLE,
-            "Start SideClock automatically when you sign in to Windows?\n\n\
-             You can change this later in Settings > System > General.",
-        );
-        match win::set_start_at_sign_in(yes) {
-            Ok(()) => log(&format!("start at sign-in: set to {yes} at first start")),
-            Err(error) => log(&format!("start at sign-in: {error}")),
-        }
+    // Then the start at sign-in (user decision 2026-12-16).
+    let yes = win::ask_yes_no(
+        TITLE,
+        "Start SideClock automatically when you sign in to Windows?\n\n\
+         You can change this later in Settings > System > General.",
+    );
+    match win::set_start_at_sign_in(yes) {
+        Ok(()) => log(&format!(
+            "start at sign-in: set to {yes} in the initial setup"
+        )),
+        Err(error) => log(&format!("start at sign-in: {error}")),
     }
 }
 
@@ -661,7 +641,9 @@ impl App {
                 }
                 clock.keep_above = None;
                 clock.detected = None;
-                if let Some(text) = clock.window.place_above_desktop() {
+                if let Some(text) = clock.window.place_above_desktop()
+                    && self.config.developer_log
+                {
                     log(&format!(
                         "desktop only on {}: {text} (check each second)",
                         monitor.name
@@ -682,7 +664,7 @@ impl App {
             let hide = hide_option && found.is_some();
             // Detailed log (menu option, off at each start): write the windows
             // at the clock position when they change.
-            if self.detailed_log {
+            if self.config.developer_log {
                 let report = format!(
                     "full-screen check on {}: monitor ({},{})-({},{}), point ({},{}), hide option={}, hide={}, windows below: {} | {} | {}",
                     monitor.name,
@@ -759,11 +741,12 @@ impl App {
     }
 
     /// Put each desktop-only clock back in front of the desktop if a window
-    /// change moved it. A line in the log for each move (RELEASE TO-DO:
-    /// decide if this line stays, after the M4e test).
+    /// change moved it. With developer logs on: a line for each move.
     fn place_desktop_clocks(&self, trigger: &str) {
         for clock in self.clocks.iter().filter(|c| c.desktop_only) {
-            if let Some(text) = clock.window.place_above_desktop() {
+            if let Some(text) = clock.window.place_above_desktop()
+                && self.config.developer_log
+            {
                 let name = self
                     .monitors
                     .iter()
@@ -924,31 +907,8 @@ impl App {
         });
         items.push(separator());
         items.push(MenuItem {
-            id: MENU_DETAILED_LOG,
-            label: "Detailed log (until exit)".into(),
-            checked: self.detailed_log,
-            enabled: true,
-            separator: false,
-        });
-        if TEST_ERROR_MENU {
-            items.push(MenuItem {
-                id: MENU_TEST_ERROR,
-                label: "Test: internal error (development)".into(),
-                checked: false,
-                enabled: true,
-                separator: false,
-            });
-        }
-        items.push(MenuItem {
             id: MENU_SETTINGS,
             label: "Settings...".into(),
-            checked: false,
-            enabled: true,
-            separator: false,
-        });
-        items.push(MenuItem {
-            id: MENU_SELECT,
-            label: "Ask for each monitor...".into(),
             checked: false,
             enabled: true,
             separator: false,
@@ -1044,6 +1004,9 @@ fn describe_config(c: &Config) -> String {
     if !c.favorite_fonts.is_empty() {
         parts.push(format!("favorite fonts = {}", c.favorite_fonts.join(", ")));
     }
+    if c.developer_log {
+        parts.push("developer logs on".into());
+    }
     parts.join("; ")
 }
 
@@ -1091,6 +1054,9 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             "favorite fonts = {}",
             new.favorite_fonts.join(", ")
         ));
+    }
+    if old.developer_log != new.developer_log {
+        parts.push(format!("developer logs = {}", new.developer_log));
     }
     if parts.is_empty() {
         "other".into()

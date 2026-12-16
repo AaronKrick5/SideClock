@@ -220,6 +220,9 @@ impl SettingsApp {
             return;
         }
         self.last_file_check = Instant::now();
+        // The start at sign-in is in Windows: the initial setup or Task
+        // Manager can change it while this window is open.
+        self.state.set_start_at_sign_in(win::start_at_sign_in());
         let time = modified_time(&self.path);
         if time == self.file_time {
             return;
@@ -271,6 +274,19 @@ impl eframe::App for SettingsApp {
                 }
             } else {
                 ui.ctx().request_repaint();
+            }
+        }
+        if self.state.take_setup_request() {
+            // The clock program asks the questions (its windows, its monitor
+            // list).
+            if win::start_initial_setup_in_running() {
+                log("initial setup started from the settings window");
+            } else {
+                log("initial setup: the clock program does not run");
+                win::message_box(
+                    win::SETTINGS_TITLE,
+                    "The initial setup needs the running SideClock. Start SideClock first.",
+                );
             }
         }
         if let Some(on) = self.state.take_sign_in_request() {

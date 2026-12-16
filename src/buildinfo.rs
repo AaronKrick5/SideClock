@@ -7,7 +7,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ARCH: &str = std::env::consts::ARCH;
 
 /// Name of the development build.
-pub const BUILD_NAME: &str = "M5a";
+pub const BUILD_NAME: &str = "M5b";
 
 /// Project page on GitHub (from Cargo.toml).
 pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
