@@ -1,4 +1,4 @@
-//! WindowsClock: a clock overlay for Windows 11.
+//! SideClock: a clock overlay for Windows 11.
 //!
 //! Build M4a: settings window (separate process, started with `--settings`).
 

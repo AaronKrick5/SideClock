@@ -537,7 +537,7 @@ pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("WindowsClock")
+    base.join("SideClock")
 }
 
 pub fn settings_path() -> PathBuf {
@@ -550,7 +550,7 @@ mod tests {
 
     fn temp_file(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("windowsclock-test-{}-{}", std::process::id(), name));
+            std::env::temp_dir().join(format!("sideclock-test-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
         dir.join("settings.json")
     }
@@ -855,5 +855,12 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, r#"{"version": 999, "monitors": []}"#).unwrap();
         assert!(matches!(Config::load(&path), Loaded::Damaged(_)));
+    }
+
+    #[test]
+    fn data_folder_is_named_sideclock() {
+        // Product name SideClock (user decision 2026-12-16). The old
+        // WindowsClock folder is not read (start fresh).
+        assert_eq!(data_dir().file_name().unwrap(), "SideClock");
     }
 }

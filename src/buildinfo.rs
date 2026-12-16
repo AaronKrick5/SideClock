@@ -7,11 +7,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ARCH: &str = std::env::consts::ARCH;
 
 /// Name of the development build.
-pub const BUILD_NAME: &str = "M4c3";
+pub const BUILD_NAME: &str = "M4d";
 
 /// One short text that identifies the build.
 pub fn summary() -> String {
-    format!("WindowsClock {VERSION} ({ARCH}), build {BUILD_NAME}")
+    format!("SideClock {VERSION} ({ARCH}), build {BUILD_NAME}")
 }
 
 #[cfg(test)]
@@ -22,6 +22,7 @@ mod tests {
     fn summary_contains_version_and_arch() {
         let s = summary();
         assert!(s.contains(VERSION));
+        assert!(s.starts_with("SideClock "));
         assert!(s.contains(ARCH));
     }
 }

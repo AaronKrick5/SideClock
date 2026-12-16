@@ -67,7 +67,7 @@ jobs:
       - name: Upload program
         uses: actions/upload-artifact@v7
         with:
-          name: WindowsClock-${{ matrix.name }}-${{ github.sha }}
-          path: target/${{ matrix.target }}/release/windowsclock.exe
+          name: SideClock-${{ matrix.name }}-${{ github.sha }}
+          path: target/${{ matrix.target }}/release/SideClock.exe
           if-no-files-found: error
           retention-days: 30

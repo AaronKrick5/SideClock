@@ -96,8 +96,8 @@ static HANDLER: OnceLock<Handler> = OnceLock::new();
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
-const CONTROLLER_CLASS: PCWSTR = w!("WindowsClock.Controller");
-const CLOCK_CLASS: PCWSTR = w!("WindowsClock.Clock");
+const CONTROLLER_CLASS: PCWSTR = w!("SideClock.Controller");
+const CLOCK_CLASS: PCWSTR = w!("SideClock.Clock");
 
 const TIMER_TICK: usize = 1;
 const TIMER_REBUILD: usize = 2;
@@ -221,7 +221,7 @@ pub fn notify_settings_changed() -> bool {
 }
 
 /// Title of the settings window. Also used to find an open settings window.
-pub const SETTINGS_TITLE: &str = "WindowsClock settings";
+pub const SETTINGS_TITLE: &str = "SideClock settings";
 
 /// If the settings window is open, bring it to the front. Returns true if
 /// it was found.
@@ -306,7 +306,7 @@ pub fn init(handler: Handler) -> Result<(), String> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CONTROLLER_CLASS,
-            w!("WindowsClock"),
+            w!("SideClock"),
             WS_POPUP,
             0,
             0,
@@ -748,7 +748,7 @@ fn skip_reason(w: &RawWindow) -> Option<&'static str> {
     } else if w.cloaked.is_some_and(|c| c != 0) {
         // "Cloaked" windows exist but Windows does not show them.
         Some("cloaked")
-    } else if w.class_name.starts_with("WindowsClock.") {
+    } else if w.class_name.starts_with("SideClock.") {
         Some("own window")
     } else {
         None
@@ -1174,7 +1174,7 @@ impl ClockWindow {
                 // No activate: never takes the keyboard focus.
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLOCK_CLASS,
-                w!("WindowsClock clock"),
+                w!("SideClock clock"),
                 WS_POPUP,
                 0,
                 0,

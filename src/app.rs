@@ -11,7 +11,7 @@ use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-const TITLE: &str = "WindowsClock";
+const TITLE: &str = "SideClock";
 const MENU_EXIT: usize = 1;
 const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
@@ -100,12 +100,12 @@ pub fn run() {
         return;
     }
 
-    logging::init(config::data_dir().join("windowsclock.log"));
+    logging::init(config::data_dir().join("sideclock.log"));
     log(&format!("start: {}", buildinfo::summary()));
 
     if let Err(error) = win::init(handle_event) {
         log(&format!("start failed: {error}"));
-        win::message_box(TITLE, &format!("WindowsClock cannot start.\n\n{error}"));
+        win::message_box(TITLE, &format!("SideClock cannot start.\n\n{error}"));
         return;
     }
 
@@ -222,7 +222,7 @@ fn show_menu() {
                 log(&format!("settings window: {error}"));
                 win::message_box(
                     TITLE,
-                    &format!("WindowsClock cannot open the settings.\n\n{error}"),
+                    &format!("SideClock cannot open the settings.\n\n{error}"),
                 );
             }
         }
@@ -311,7 +311,7 @@ fn ask_selection() {
         win::message_box(
             TITLE,
             "No monitor is selected, so no clock is shown.\n\n\
-             WindowsClock continues to run. To select a monitor, use the WindowsClock \
+             SideClock continues to run. To select a monitor, use the SideClock \
              icon in the notification area of the taskbar.",
         );
     }
@@ -630,7 +630,7 @@ impl App {
                 log(&format!("cannot save settings: {error}"));
                 win::message_box(
                     TITLE,
-                    &format!("WindowsClock cannot save the settings.\n\n{error}"),
+                    &format!("SideClock cannot save the settings.\n\n{error}"),
                 );
             }
         }

@@ -33,7 +33,7 @@ fn log(text: &str) {
 }
 
 pub fn run() {
-    logging::init_shared(config::data_dir().join("windowsclock.log"));
+    logging::init_shared(config::data_dir().join("sideclock.log"));
     if win::focus_settings_window() {
         // A settings window is already open. It is now in front.
         return;

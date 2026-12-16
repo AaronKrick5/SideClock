@@ -1,11 +1,16 @@
 [package]
-name = "windowsclock"
-version = "0.4.5"
+name = "sideclock"
+version = "0.4.6"
 edition = "2024"
 license = "MIT"
 description = "A clock overlay for Windows 11 that shows only on the monitors you select."
-repository = "https://github.com/AaronKrick5/WindowsClock"
+repository = "https://github.com/AaronKrick5/SideClock"
 publish = false
+
+# Program file name SideClock.exe (user decision 2026-12-16).
+[[bin]]
+name = "SideClock"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
