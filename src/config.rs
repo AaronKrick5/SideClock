@@ -53,6 +53,22 @@ pub enum TextAlign {
     Right,
 }
 
+/// What is drawn behind the text (user decision 2026-12-16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundStyle {
+    /// A box behind the whole clock (builds M1 to M4g).
+    #[default]
+    Box,
+    /// A line around each character, `OUTLINE_WIDTH` wide.
+    Outline,
+    /// Only the text.
+    None,
+}
+
+/// Width of the outline in pixels at 100 % scaling (user decision 2026-12-16).
+pub const OUTLINE_WIDTH: i32 = 3;
+
 /// Largest offset from a monitor edge, in pixels at 100 % scaling.
 pub const MAX_OFFSET: i32 = 2000;
 /// Allowed text size in points.
@@ -124,6 +140,9 @@ pub struct ClockSettings {
     pub background_color: Rgb,
     /// Opacity of the background, 0 (none) to 100 (solid).
     pub background_opacity: u8,
+    /// Box, outline, or nothing behind the text. The box and the outline use
+    /// the background color and opacity.
+    pub background_style: BackgroundStyle,
     /// Show the date below the time. Default on (user decision 2026-12-15).
     pub show_date: bool,
     /// Show seconds in the time. Default on (user decision 2026-12-15).
@@ -151,6 +170,7 @@ impl Default for ClockSettings {
             background_color: Rgb::BLACK,
             // 67 % is about 170 of 255, the background of builds M1 to M4a.
             background_opacity: 67,
+            background_style: BackgroundStyle::Box,
             show_date: true,
             show_seconds: true,
             time_format: String::new(),
@@ -1052,5 +1072,22 @@ mod tests {
         assert_eq!(size(500), 200);
         assert_eq!(size(150), 150);
         assert_eq!(size(2), 8);
+    }
+
+    #[test]
+    fn background_style_default_and_file_names() {
+        assert_eq!(
+            ClockSettings::default().background_style,
+            BackgroundStyle::Box
+        );
+        let text = r#"{"version":2,"defaults":{"background_style":"outline"}}"#;
+        let c = Config::parse(text).unwrap();
+        assert_eq!(c.defaults.background_style, BackgroundStyle::Outline);
+        let saved = serde_json::to_string(&ClockSettings {
+            background_style: BackgroundStyle::None,
+            ..ClockSettings::default()
+        })
+        .unwrap();
+        assert!(saved.contains(r#""background_style":"none""#));
     }
 }

@@ -4,7 +4,7 @@
 //! Only documented Windows interfaces are used. No code is injected into
 //! other programs and the taskbar is not changed.
 
-use crate::config::ClockSettings;
+use crate::config::{BackgroundStyle, ClockSettings, OUTLINE_WIDTH};
 use crate::fullscreen::WindowInfo;
 use crate::geometry::{self, Rect};
 use crate::icon;
@@ -1415,13 +1415,28 @@ impl ClockWindow {
                         (width as usize) * (height as usize),
                     );
                     let text = settings.text_color;
+                    let text = (text.0, text.1, text.2);
                     let background = settings.background_color;
-                    render::compose_text(
-                        pixels,
-                        (text.0, text.1, text.2),
-                        (background.0, background.1, background.2),
-                        settings.background_alpha(),
-                    );
+                    let background = (background.0, background.1, background.2);
+                    match settings.background_style {
+                        BackgroundStyle::Box => render::compose_text(
+                            pixels,
+                            text,
+                            background,
+                            settings.background_alpha(),
+                        ),
+                        // The outline fits in the padding (3 px is less than
+                        // PADDING_Y at each scaling).
+                        BackgroundStyle::Outline => render::compose_outline(
+                            pixels,
+                            width as usize,
+                            text,
+                            background,
+                            settings.background_alpha(),
+                            geometry::scale(OUTLINE_WIDTH, dpi).max(1) as u32,
+                        ),
+                        BackgroundStyle::None => render::compose_text(pixels, text, background, 0),
+                    }
 
                     let (x, y) = geometry::place(
                         monitor,

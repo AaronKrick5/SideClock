@@ -55,9 +55,185 @@ pub fn compose_text(
     }
 }
 
+/// Like `compose_text`, but the background is an outline around the text
+/// (user decision 2026-12-16), `width` pixels wide, with soft edges.
+/// `columns` is the width of the image in pixels.
+pub fn compose_outline(
+    pixels: &mut [u32],
+    columns: usize,
+    text: (u8, u8, u8),
+    background: (u8, u8, u8),
+    background_alpha: u8,
+    width: u32,
+) {
+    if columns == 0 || pixels.is_empty() {
+        return;
+    }
+    let rows = pixels.len() / columns;
+    let coverage: Vec<u32> = pixels.iter().map(|&p| pixel_coverage(p)).collect();
+    // Distance of each pixel to the nearest text pixel.
+    let inside: Vec<bool> = coverage.iter().map(|&c| c >= 128).collect();
+    let distance = distance_to_text(&inside, columns, rows);
+    let radius = width as f32;
+    let bg_a = f32::from(background_alpha);
+    for (i, p) in pixels.iter_mut().enumerate() {
+        // Distances are between pixel centers; the edge of a text pixel is
+        // half a pixel from its center. 1 inside the outline, 0 outside, a
+        // soft step of one pixel between.
+        let outline = (radius + 1.0 - distance[i]).clamp(0.0, 1.0);
+        let alpha = (outline * bg_a).round() as u32;
+        *p = over(coverage[i], text, background, alpha);
+    }
+}
+
+/// Text coverage of a pixel where white text was drawn on black (0 to 255).
+fn pixel_coverage(p: u32) -> u32 {
+    let b = p & 0xFF;
+    let g = (p >> 8) & 0xFF;
+    let r = (p >> 16) & 0xFF;
+    r.max(g).max(b)
+}
+
+/// Text (coverage 0 to 255) over a background of opacity `bg_a` (0 to 255).
+/// Returns a premultiplied BGRA pixel.
+fn over(coverage: u32, text: (u8, u8, u8), background: (u8, u8, u8), bg_a: u32) -> u32 {
+    let rest = 255 - coverage;
+    let pre = |c: u8| (u32::from(c) * bg_a + 127) / 255;
+    let mix = |t: u8, bg: u32| (u32::from(t) * coverage + bg * rest + 127) / 255;
+    let alpha = coverage + (rest * bg_a + 127) / 255;
+    let (cr, cg, cb) = (
+        mix(text.0, pre(background.0)),
+        mix(text.1, pre(background.1)),
+        mix(text.2, pre(background.2)),
+    );
+    (alpha << 24) | (cr.min(alpha) << 16) | (cg.min(alpha) << 8) | cb.min(alpha)
+}
+
+/// Euclidean distance (pixels) from each pixel to the nearest `true` pixel.
+/// Exact, linear time (Felzenszwalb and Huttenlocher). With no `true`
+/// pixel, all distances are large.
+fn distance_to_text(inside: &[bool], columns: usize, rows: usize) -> Vec<f32> {
+    const FAR: f32 = 1.0e10;
+    let mut squared: Vec<f32> = inside.iter().map(|&t| if t { 0.0 } else { FAR }).collect();
+    let mut line = Vec::new();
+    // Columns first, then rows.
+    for x in 0..columns {
+        line.clear();
+        line.extend((0..rows).map(|y| squared[y * columns + x]));
+        let done = distance_1d(&line);
+        for (y, d) in done.into_iter().enumerate() {
+            squared[y * columns + x] = d;
+        }
+    }
+    for y in 0..rows {
+        let row = &mut squared[y * columns..(y + 1) * columns];
+        let done = distance_1d(row);
+        row.copy_from_slice(&done);
+    }
+    squared.into_iter().map(f32::sqrt).collect()
+}
+
+/// One-dimensional squared distance transform of `f` (lower envelope of
+/// parabolas).
+fn distance_1d(f: &[f32]) -> Vec<f32> {
+    let n = f.len();
+    let mut result = vec![0.0; n];
+    if n == 0 {
+        return result;
+    }
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f32; n + 1];
+    let mut k = 0usize;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    let intersection = |q: usize, p: usize| {
+        let (qf, pf) = (q as f32, p as f32);
+        ((f[q] + qf * qf) - (f[p] + pf * pf)) / (2.0 * qf - 2.0 * pf)
+    };
+    for q in 1..n {
+        let mut s = intersection(q, v[k]);
+        while s <= z[k] {
+            k -= 1;
+            s = intersection(q, v[k]);
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = f32::INFINITY;
+    }
+    k = 0;
+    for (q, out) in result.iter_mut().enumerate() {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let d = q as f32 - v[k] as f32;
+        *out = d * d + f[v[k]];
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Image with one white text pixel in the middle.
+    fn dot(columns: usize, rows: usize) -> Vec<u32> {
+        let mut pixels = vec![0u32; columns * rows];
+        pixels[(rows / 2) * columns + columns / 2] = 0x00FF_FFFF;
+        pixels
+    }
+
+    #[test]
+    fn distance_transform_is_exact() {
+        let (columns, rows) = (9, 7);
+        let mut inside = vec![false; columns * rows];
+        inside[3 * columns + 4] = true;
+        let d = distance_to_text(&inside, columns, rows);
+        assert_eq!(d[3 * columns + 4], 0.0);
+        assert!((d[3 * columns + 7] - 3.0).abs() < 1e-4);
+        assert!((d[columns + 2] - 8.0f32.sqrt()).abs() < 1e-4);
+        assert!((d[0] - 25.0f32.sqrt()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn outline_is_round_and_width_wide() {
+        let (columns, rows) = (21, 21);
+        let mut pixels = dot(columns, rows);
+        compose_outline(&mut pixels, columns, (255, 255, 255), (0, 0, 0), 255, 3);
+        let alpha = |x: usize, y: usize| pixels[y * columns + x] >> 24;
+        // Text pixel: opaque white.
+        assert_eq!(pixels[10 * columns + 10], 0xFFFF_FFFF);
+        // Inside the outline (distance 3): opaque black.
+        assert_eq!(alpha(13, 10), 255);
+        assert_eq!(pixels[10 * columns + 13] & 0x00FF_FFFF, 0);
+        // Soft edge (distance 3 to 4) and nothing beyond.
+        assert_eq!(alpha(14, 10), 0);
+        assert_eq!(alpha(15, 10), 0);
+        // Round, not square: the corner at (3, 3) is 4.24 away.
+        assert_eq!(alpha(13, 13), 0);
+        assert_eq!(alpha(12, 12), 255);
+        // Far away: fully transparent.
+        assert_eq!(pixels[0], 0);
+    }
+
+    #[test]
+    fn outline_uses_background_opacity() {
+        let (columns, rows) = (11, 11);
+        let mut pixels = dot(columns, rows);
+        compose_outline(&mut pixels, columns, (255, 255, 255), (255, 0, 0), 128, 3);
+        let p = pixels[5 * columns + 7];
+        assert_eq!(p >> 24, 128);
+        // Premultiplied red at half opacity.
+        assert_eq!((p >> 16) & 0xFF, 128);
+    }
+
+    #[test]
+    fn outline_on_empty_image_is_transparent() {
+        let mut pixels = vec![0u32; 30];
+        compose_outline(&mut pixels, 6, (255, 255, 255), (0, 0, 0), 255, 3);
+        assert!(pixels.iter().all(|&p| p == 0));
+        compose_outline(&mut [], 0, (255, 255, 255), (0, 0, 0), 255, 3);
+    }
 
     #[test]
     fn background_pixel_gets_background_alpha() {

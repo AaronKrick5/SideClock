@@ -260,7 +260,7 @@ impl eframe::App for SettingsApp {
                     screen.and_then(|h| settings_ui::start_height(self.state.needed_height(), h))
                 {
                     log(&format!(
-                        "window made higher for the monitor list: {height:.0}"
+                        "window height at start set to {height:.0} (monitor list or screen size)"
                     ));
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                         width, height,

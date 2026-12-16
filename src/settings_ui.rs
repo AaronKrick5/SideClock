@@ -7,11 +7,11 @@
 //! Rules (user decisions 2026-12-15):
 //! - A change takes effect at once and is saved at once. No OK or Cancel.
 //! - One set of default settings. Each monitor uses them or has its own.
-//! - Tabs: Monitors, Position, Appearance, Format, General.
+//! - Tabs: System (General, Monitors, About), Format, Appearance, Position.
 
 use crate::config::{
-    ClockSettings, Config, HorizontalPosition, MAX_FONT_SIZE, MAX_OFFSET, MIN_FONT_SIZE, Rgb,
-    TextAlign, VerticalEdge,
+    BackgroundStyle, ClockSettings, Config, HorizontalPosition, MAX_FONT_SIZE, MAX_OFFSET,
+    MIN_FONT_SIZE, OUTLINE_WIDTH, Rgb, TextAlign, VerticalEdge,
 };
 use egui::Ui;
 
@@ -92,19 +92,21 @@ pub struct SettingsState {
 
 /// Size of the settings window at start (points, inner size). All tabs fit
 /// without scrolling (test `every_tab_fits_the_default_window_size`).
-pub const WINDOW_SIZE: [f32; 2] = [800.0, 640.0];
+pub const WINDOW_SIZE: [f32; 2] = [800.0, 680.0];
 /// Smallest size of the settings window. Tabs then scroll.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
 /// Space kept free above and below the window when it grows at start.
 const SCREEN_MARGIN: f32 = 80.0;
 
-/// Window height at start when the content needs more than `WINDOW_SIZE`
-/// (for example the System tab with three or more monitors). `needed` is
-/// the content height, `screen` the height of the monitor (points). None:
-/// the default height is enough. The window never grows beyond the screen.
+/// Window height at start, if it must be different from `WINDOW_SIZE`:
+/// higher when the content needs more (for example the System tab with
+/// five or more monitors), lower on a small screen. `needed` is the content
+/// height, `screen` the height of the monitor (points). The window is never
+/// higher than the screen; on a small screen the tabs can then scroll.
 pub fn start_height(needed: f32, screen: f32) -> Option<f32> {
     let limit = (screen - SCREEN_MARGIN).max(MIN_WINDOW_SIZE[1]);
-    (needed > WINDOW_SIZE[1]).then(|| needed.min(limit).max(WINDOW_SIZE[1]))
+    let height = needed.max(WINDOW_SIZE[1]).min(limit);
+    (height != WINDOW_SIZE[1]).then_some(height)
 }
 
 /// Height of the font list in the Appearance tab (points).
@@ -225,15 +227,13 @@ impl SettingsState {
 
     fn about_section(&mut self, ui: &mut Ui) {
         ui.heading("About");
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::buildinfo::summary());
-            ui.add_space(8.0);
-            for (text, url) in ABOUT_LINKS {
-                if ui.link(text).on_hover_text(url).clicked() {
-                    self.open_requests.push(url.to_string());
-                }
+        ui.label(crate::buildinfo::summary());
+        // Each link on its own line (user decision 2026-12-16).
+        for (text, url) in ABOUT_LINKS {
+            if ui.link(text).on_hover_text(url).clicked() {
+                self.open_requests.push(url.to_string());
             }
-        });
+        }
     }
 
     fn monitors_section(&mut self, ui: &mut Ui) {
@@ -629,17 +629,36 @@ impl SettingsState {
                 color_field(ui, "text_hex", &mut self.text_hex, &mut s.text_color);
                 ui.end_row();
 
+                // Box, outline, or nothing (user decision 2026-12-16).
+                ui.label("Background");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::Box, "Box");
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::Outline, "Outline")
+                        .on_hover_text(format!(
+                            "A line {OUTLINE_WIDTH} px wide around each character \
+                             (at 100 % Windows scaling)."
+                        ));
+                    ui.radio_value(&mut s.background_style, BackgroundStyle::None, "None");
+                });
+                ui.end_row();
+
+                let background = s.background_style != BackgroundStyle::None;
                 ui.label("Background color");
-                color_field(
-                    ui,
-                    "background_hex",
-                    &mut self.background_hex,
-                    &mut s.background_color,
-                );
+                ui.add_enabled_ui(background, |ui| {
+                    color_field(
+                        ui,
+                        "background_hex",
+                        &mut self.background_hex,
+                        &mut s.background_color,
+                    );
+                });
                 ui.end_row();
 
                 ui.label("Background opacity");
-                ui.add(egui::Slider::new(&mut s.background_opacity, 0..=100).suffix(" %"));
+                ui.add_enabled(
+                    background,
+                    egui::Slider::new(&mut s.background_opacity, 0..=100).suffix(" %"),
+                );
                 ui.end_row();
             });
         ui.weak("Text size is in points at 100 % Windows scaling.");
@@ -726,6 +745,7 @@ fn reset_appearance(s: &mut ClockSettings) {
     s.text_color = d.text_color;
     s.background_color = d.background_color;
     s.background_opacity = d.background_opacity;
+    s.background_style = d.background_style;
 }
 
 /// Color button with a picker, and a text field for `#RRGGBB`. `buffer`
@@ -1213,10 +1233,13 @@ mod tests {
         let six = needed_height(&ctx, &mut state);
         assert!(six > WINDOW_SIZE[1]);
         assert_eq!(start_height(six, 1440.0), Some(six));
-        // Never higher than the screen allows, never lower than the default.
+        // Never higher than the screen allows.
         assert_eq!(start_height(six, 720.0), Some(640.0));
         assert_eq!(start_height(900.0, 1000.0), Some(900.0));
         assert_eq!(start_height(2000.0, 1080.0), Some(1000.0));
+        // Small screen (for example 1080p at 150 %): lower than the default.
+        assert_eq!(start_height(600.0, 700.0), Some(620.0));
+        assert_eq!(start_height(600.0, 100.0), Some(MIN_WINDOW_SIZE[1]));
     }
 
     #[test]
