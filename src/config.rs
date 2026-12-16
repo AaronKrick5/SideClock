@@ -185,7 +185,7 @@ impl ClockSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorSetting {
     /// Model code of the monitor, lower case.
     pub model: String,
@@ -204,6 +204,30 @@ pub struct MonitorSetting {
     /// desktop is visible (FR-11a, user decision 2026-12-16: per monitor).
     #[serde(default, skip_serializing_if = "is_false")]
     pub desktop_only: bool,
+    /// True if the clock hides while a full-screen application is below it
+    /// (FR-13). Per monitor, on by default (user decisions 2026-12-16). Only
+    /// written to the file when off. Not used by desktop-only clocks.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hide_on_fullscreen: bool,
+}
+
+impl MonitorSetting {
+    /// New entry with the default choices.
+    fn new(model: &str, instance: &str, name: &str) -> MonitorSetting {
+        MonitorSetting {
+            model: model.to_string(),
+            instance: instance.to_string(),
+            enabled: false,
+            name: name.to_string(),
+            custom: None,
+            desktop_only: false,
+            hide_on_fullscreen: true,
+        }
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 fn is_false(value: &bool) -> bool {
@@ -213,10 +237,6 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub version: u32,
-    /// True if a clock hides when a full-screen application is below it.
-    /// The user can change this option.
-    #[serde(default = "default_true")]
-    pub hide_on_fullscreen: bool,
     /// Fonts that the user marked as favorites in the settings window.
     #[serde(default)]
     pub favorite_fonts: Vec<String>,
@@ -267,6 +287,28 @@ fn move_format_settings(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
+/// Move the full-screen option of a file up to build M4f (one option for all
+/// clocks) into each monitor entry that does not have its own value (user
+/// decision 2026-12-16: per monitor). The old value stays in effect.
+fn move_fullscreen_setting(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(root) = value.as_object_mut() else {
+        return value;
+    };
+    let Some(old) = root.remove("hide_on_fullscreen") else {
+        return value;
+    };
+    if let Some(serde_json::Value::Array(monitors)) = root.get_mut("monitors") {
+        for m in monitors.iter_mut() {
+            if let Some(object) = m.as_object_mut() {
+                object
+                    .entry("hide_on_fullscreen")
+                    .or_insert_with(|| old.clone());
+            }
+        }
+    }
+    value
+}
+
 fn default_true() -> bool {
     true
 }
@@ -275,7 +317,6 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             version: CURRENT_VERSION,
-            hide_on_fullscreen: true,
             favorite_fonts: Vec::new(),
             defaults: ClockSettings::default(),
             monitors: Vec::new(),
@@ -313,12 +354,8 @@ impl From<ConfigV1> for Config {
                     existing.enabled = existing.enabled && setting.enabled;
                 } else {
                     config.monitors.push(MonitorSetting {
-                        model,
-                        instance,
                         enabled: setting.enabled,
-                        name: setting.name,
-                        custom: None,
-                        desktop_only: false,
+                        ..MonitorSetting::new(&model, &instance, &setting.name)
                     });
                 }
             }
@@ -398,14 +435,15 @@ impl Config {
             return false;
         }
         let found = self.find(model, instance, connected_same_model);
+        // The other choices of the monitor stay.
         let new = MonitorSetting {
-            model: model.to_string(),
-            instance: instance.to_string(),
             enabled,
             name: name.to_string(),
-            // The own settings and the desktop-only choice of the monitor stay.
-            custom: found.and_then(|i| self.monitors[i].custom.clone()),
-            desktop_only: found.is_some_and(|i| self.monitors[i].desktop_only),
+            instance: instance.to_string(),
+            ..found.map_or_else(
+                || MonitorSetting::new(model, instance, name),
+                |i| self.monitors[i].clone(),
+            )
         };
         match found {
             Some(i) => {
@@ -452,12 +490,49 @@ impl Config {
             }
             None => {
                 self.monitors.push(MonitorSetting {
-                    model: model.to_string(),
-                    instance: instance.to_string(),
-                    enabled: false,
-                    name: name.to_string(),
-                    custom: None,
                     desktop_only,
+                    ..MonitorSetting::new(model, instance, name)
+                });
+                true
+            }
+        }
+    }
+
+    /// True if the clock on this monitor hides for full-screen applications.
+    /// On for a monitor that is not in the file.
+    pub fn is_hide_on_fullscreen(
+        &self,
+        model: &str,
+        instance: &str,
+        connected_same_model: usize,
+    ) -> bool {
+        self.find(model, instance, connected_same_model)
+            .is_none_or(|i| self.monitors[i].hide_on_fullscreen)
+    }
+
+    /// Set the full-screen choice for one monitor. A monitor that is not in
+    /// the file is added with no clock. Returns true if the settings changed.
+    pub fn set_hide_on_fullscreen(
+        &mut self,
+        model: &str,
+        instance: &str,
+        name: &str,
+        connected_same_model: usize,
+        hide: bool,
+    ) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        match self.find(model, instance, connected_same_model) {
+            Some(i) => {
+                let changed = self.monitors[i].hide_on_fullscreen != hide;
+                self.monitors[i].hide_on_fullscreen = hide;
+                changed
+            }
+            None => {
+                self.monitors.push(MonitorSetting {
+                    hide_on_fullscreen: hide,
+                    ..MonitorSetting::new(model, instance, name)
                 });
                 true
             }
@@ -510,12 +585,8 @@ impl Config {
             }
             None => {
                 self.monitors.push(MonitorSetting {
-                    model: model.to_string(),
-                    instance: instance.to_string(),
-                    enabled: false,
-                    name: name.to_string(),
                     custom,
-                    desktop_only: false,
+                    ..MonitorSetting::new(model, instance, name)
                 });
                 true
             }
@@ -534,8 +605,10 @@ impl Config {
             1 => serde_json::from_value::<ConfigV1>(value)
                 .map(Config::from)
                 .map_err(|e| format!("cannot understand version 1 file: {e}")),
-            2 => serde_json::from_value::<Config>(move_format_settings(value))
-                .map_err(|e| format!("cannot understand file: {e}")),
+            2 => serde_json::from_value::<Config>(move_fullscreen_setting(move_format_settings(
+                value,
+            )))
+            .map_err(|e| format!("cannot understand file: {e}")),
             newer => Err(format!("file version {newer} is newer than this program")),
         }
     }
@@ -615,7 +688,6 @@ mod tests {
     fn file_from_build_m2_gets_new_defaults() {
         let text = r#"{"version":2,"hide_on_fullscreen":false,"monitors":[]}"#;
         let c = Config::parse(text).unwrap();
-        assert!(!c.hide_on_fullscreen);
         assert!(c.defaults.show_date);
         assert!(c.defaults.show_seconds);
         assert_eq!(c.defaults.time_format, "");
@@ -882,11 +954,36 @@ mod tests {
 
     #[test]
     fn full_screen_option_is_on_if_the_file_does_not_have_it() {
-        let c = Config::parse(r#"{"version": 2, "monitors": []}"#).unwrap();
-        assert!(c.hide_on_fullscreen);
-        let c = Config::parse(r#"{"version": 2, "hide_on_fullscreen": false, "monitors": []}"#)
-            .unwrap();
-        assert!(!c.hide_on_fullscreen);
+        let text =
+            r#"{"version": 2, "monitors": [{"model":"gsm7727","instance":"a","enabled":true}]}"#;
+        let c = Config::parse(text).unwrap();
+        assert!(c.is_hide_on_fullscreen("gsm7727", "a", 1));
+        // A monitor that is not in the file: on.
+        assert!(c.is_hide_on_fullscreen("dela246", "b", 1));
+    }
+
+    #[test]
+    fn old_full_screen_option_moves_to_each_monitor() {
+        // Files up to build M4f: one option for all clocks.
+        let text = r#"{"version": 2, "hide_on_fullscreen": false, "monitors": [
+            {"model":"gsm7727","instance":"a","enabled":true},
+            {"model":"dela246","instance":"b","enabled":false,"hide_on_fullscreen":true}]}"#;
+        let mut c = Config::parse(text).unwrap();
+        assert!(!c.is_hide_on_fullscreen("gsm7727", "a", 1));
+        // A value that is already in the entry is kept.
+        assert!(c.is_hide_on_fullscreen("dela246", "b", 1));
+        // New monitors: on.
+        assert!(c.is_hide_on_fullscreen("abc1234", "c", 1));
+        // Saved: no option for all clocks any more; off is written per monitor.
+        let saved = serde_json::to_value(&c).unwrap();
+        assert!(saved.get("hide_on_fullscreen").is_none());
+        assert_eq!(saved.to_string().matches("hide_on_fullscreen").count(), 1);
+        // The choice is per monitor and a selection change keeps it.
+        assert!(c.set_hide_on_fullscreen("gsm7727", "a", "LG", 1, true));
+        assert!(c.set_hide_on_fullscreen("dela246", "b", "Dell", 1, false));
+        c.set_enabled("dela246", "b", "Dell", 1, true);
+        assert!(c.is_hide_on_fullscreen("gsm7727", "a", 1));
+        assert!(!c.is_hide_on_fullscreen("dela246", "b", 1));
     }
 
     #[test]

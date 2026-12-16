@@ -271,24 +271,39 @@ impl SettingsState {
                 self.config
                     .set_enabled(&m.model, &m.instance, &m.name, m.same_model, enabled);
             }
-            let mut desktop_only = self
+            // "Always on top" is the opposite of the saved desktop-only
+            // choice (user decision 2026-12-16), so that saved choices stay
+            // as they are.
+            let mut on_top = !self
                 .config
                 .is_desktop_only(&m.model, &m.instance, m.same_model);
             if ui
-                .add_enabled(
-                    enabled,
-                    egui::Checkbox::new(&mut desktop_only, "Desktop only"),
-                )
-                .on_hover_text(DESKTOP_ONLY_HELP)
-                .on_disabled_hover_text(DESKTOP_ONLY_HELP)
+                .add_enabled(enabled, egui::Checkbox::new(&mut on_top, "Always on top"))
+                .on_hover_text(ON_TOP_HELP)
+                .on_disabled_hover_text(ON_TOP_HELP)
                 .changed()
             {
-                self.config.set_desktop_only(
+                self.config
+                    .set_desktop_only(&m.model, &m.instance, &m.name, m.same_model, !on_top);
+            }
+            let mut hide = self
+                .config
+                .is_hide_on_fullscreen(&m.model, &m.instance, m.same_model);
+            if ui
+                .add_enabled(
+                    enabled && on_top,
+                    egui::Checkbox::new(&mut hide, "Hide on full-screen"),
+                )
+                .on_hover_text(HIDE_HELP)
+                .on_disabled_hover_text(HIDE_HELP)
+                .changed()
+            {
+                self.config.set_hide_on_fullscreen(
                     &m.model,
                     &m.instance,
                     &m.name,
                     m.same_model,
-                    desktop_only,
+                    hide,
                 );
             }
             let mut own = self
@@ -632,13 +647,6 @@ impl SettingsState {
 
     fn general_section(&mut self, ui: &mut Ui) {
         ui.heading("General");
-        ui.checkbox(
-            &mut self.config.hide_on_fullscreen,
-            "Hide clock for full-screen applications",
-        );
-        ui.weak("When this is off, the clock stays in front of full-screen windows.");
-        ui.weak("Desktop-only clocks are always behind all windows.");
-        ui.add_space(8.0);
         ui.label("Start at sign-in comes in build M5.");
     }
 }
@@ -649,9 +657,15 @@ fn format_field_id(kind: &str, target: Target) -> egui::Id {
     egui::Id::unique(("format field", kind, target))
 }
 
-/// Hover text of the "Desktop only" checkbox.
-const DESKTOP_ONLY_HELP: &str = "The clock is behind all windows. It shows only where the \
-desktop is visible. It is in front of the desktop icons.";
+/// Hover text of the "Always on top" checkbox.
+const ON_TOP_HELP: &str = "On: the clock is in front of all windows (below the taskbar). \
+Off: the clock is behind all windows and shows only where the desktop is visible, in front \
+of the desktop icons.";
+
+/// Hover text of the "Hide on full-screen" checkbox.
+const HIDE_HELP: &str = "On: the clock hides while a full-screen program (for example a \
+video or a game) is on this monitor. Off: the clock stays in front of it. Only for clocks \
+that are always on top.";
 
 /// Links in the About section (text, address).
 const ABOUT_LINKS: [(&str, &str); 3] = [
@@ -1147,7 +1161,8 @@ mod tests {
 
     #[test]
     fn system_tab_shows_general_monitors_about_in_this_order() {
-        // User decision 2026-12-16: General first. Desktop only per monitor.
+        // User decisions 2026-12-16: General first. Always on top and hide on
+        // full-screen per monitor.
         let Some(ctx) = context() else {
             return;
         };
@@ -1171,7 +1186,8 @@ mod tests {
         let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
         assert!(top("General") < top("Monitors"));
         assert!(top("Monitors") < top("About"));
-        assert!(top("Desktop only") > top("Monitors"));
+        assert!(top("Always on top") > top("Monitors"));
+        assert!(top("Hide on full-screen") > top("Always on top"));
         for (text, _) in ABOUT_LINKS {
             assert!(top(text) > top("About"));
         }

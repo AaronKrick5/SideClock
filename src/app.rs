@@ -15,7 +15,7 @@ const TITLE: &str = "SideClock";
 const MENU_EXIT: usize = 1;
 const MENU_SELECT: usize = 2;
 const MENU_HEADER: usize = 3;
-const MENU_FULLSCREEN: usize = 4;
+// Id 4 was the full-screen option for all clocks (per monitor since M4f).
 const MENU_DETAILED_LOG: usize = 5;
 const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
@@ -264,17 +264,6 @@ fn show_menu() {
                 app.update_fullscreen();
             });
         }
-        MENU_FULLSCREEN => {
-            with_app(|app| {
-                app.config.hide_on_fullscreen = !app.config.hide_on_fullscreen;
-                log(&format!(
-                    "option: hide for full-screen applications = {}",
-                    app.config.hide_on_fullscreen
-                ));
-                app.save();
-                app.rebuild();
-            });
-        }
         id if id >= MENU_MONITOR_BASE => {
             if let Some(monitor) = monitors.get(id - MENU_MONITOR_BASE) {
                 with_app(|app| {
@@ -483,7 +472,6 @@ impl App {
             win::set_keep_front_timer(false);
             return false;
         }
-        let hide_option = self.config.hide_on_fullscreen;
         let windows = win::visible_windows();
         for clock in &mut self.clocks {
             let Some(monitor) = self.monitors.iter().find(|m| m.runtime_key() == clock.key) else {
@@ -507,11 +495,14 @@ impl App {
                 }
                 continue;
             }
-            let settings = self.config.clock_settings(
-                &monitor.model,
-                &monitor.instance,
-                monitors::count_model(&self.monitors, &monitor.model),
-            );
+            let same_model = monitors::count_model(&self.monitors, &monitor.model);
+            let settings =
+                self.config
+                    .clock_settings(&monitor.model, &monitor.instance, same_model);
+            // Per monitor (user decision 2026-12-16).
+            let hide_option =
+                self.config
+                    .is_hide_on_fullscreen(&monitor.model, &monitor.instance, same_model);
             let point = win::clock_point(monitor.rect, monitor.dpi, &settings);
             let found = fullscreen::fullscreen_below(&windows, monitor.rect, point);
             let hide = hide_option && found.is_some();
@@ -759,13 +750,6 @@ impl App {
         });
         items.push(separator());
         items.push(MenuItem {
-            id: MENU_FULLSCREEN,
-            label: "Hide clock for full-screen applications".into(),
-            checked: self.config.hide_on_fullscreen,
-            enabled: true,
-            separator: false,
-        });
-        items.push(MenuItem {
             id: MENU_DETAILED_LOG,
             label: "Detailed log (until exit)".into(),
             checked: self.detailed_log,
@@ -861,7 +845,10 @@ fn describe_config(c: &Config) -> String {
     )];
     for m in &c.monitors {
         if m.desktop_only {
-            parts.push(format!("{} desktop only", m.name));
+            parts.push(format!("{} not always on top", m.name));
+        }
+        if !m.hide_on_fullscreen {
+            parts.push(format!("{} not hidden on full-screen", m.name));
         }
         if let Some(own) = &m.custom {
             parts.push(format!(
@@ -895,7 +882,15 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             parts.push(format!("show clock on {} = {}", m.name, m.enabled));
         }
         if before.map_or(m.desktop_only, |b| b.desktop_only != m.desktop_only) {
-            parts.push(format!("desktop only on {} = {}", m.name, m.desktop_only));
+            parts.push(format!("always on top on {} = {}", m.name, !m.desktop_only));
+        }
+        if before.map_or(!m.hide_on_fullscreen, |b| {
+            b.hide_on_fullscreen != m.hide_on_fullscreen
+        }) {
+            parts.push(format!(
+                "hide on full-screen on {} = {}",
+                m.name, m.hide_on_fullscreen
+            ));
         }
         if before.map(|b| &b.custom) != Some(&m.custom) {
             match &m.custom {
@@ -913,9 +908,6 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             "favorite fonts = {}",
             new.favorite_fonts.join(", ")
         ));
-    }
-    if old.hide_on_fullscreen != new.hide_on_fullscreen {
-        parts.push(format!("hide for full-screen = {}", new.hide_on_fullscreen));
     }
     if parts.is_empty() {
         "other".into()
