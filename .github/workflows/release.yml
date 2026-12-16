@@ -3,11 +3,23 @@ name: Release
 # A version tag (for example v1.0.0) makes a GitHub Release with the program
 # files for x64 and ARM64, a SHA-256 list (used by the update check), and the
 # release notes from CHANGELOG.md. Build M6.
+#
+# Two ways to start it: push a tag v1.2.3, or on GitHub: Actions > Release >
+# Run workflow (branch main), with the version 1.2.3. The second way makes
+# the tag on the newest commit of main.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, for example 1.0.0 (must be the version in Cargo.toml)"
+        required: true
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
 
 permissions:
   contents: read
@@ -15,6 +27,8 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.name }}
+    # "Run workflow" only from main.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: windows-latest
     strategy:
       fail-fast: true
@@ -34,8 +48,8 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} does not match the version $version in Cargo.toml"
+          if ("v$version" -ne "$env:TAG") {
+            throw "Tag $env:TAG does not match the version $version in Cargo.toml"
           }
       - name: Tests
         if: matrix.name == 'x64'
@@ -72,7 +86,7 @@ jobs:
           cat SHA256SUMS.txt
       - name: Release notes from CHANGELOG.md
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           awk -v v="$version" '
             $0 ~ "^## \\[" v "\\]" { found = 1; next }
             found && /^## \[/ { exit }
@@ -88,6 +102,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pre=""
-          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" files/SideClock-x64.exe files/SideClock-arm64.exe \
-            files/SHA256SUMS.txt --title "SideClock ${GITHUB_REF_NAME#v}" --notes-file notes.md $pre
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          # With "Run workflow" the tag does not exist yet: it is made on the
+          # built commit.
+          gh release create "$TAG" files/SideClock-x64.exe files/SideClock-arm64.exe \
+            files/SHA256SUMS.txt --target "$GITHUB_SHA" --title "SideClock ${TAG#v}" \
+            --notes-file notes.md $pre
