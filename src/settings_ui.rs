@@ -45,15 +45,16 @@ pub struct MonitorEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
-    Monitors,
+    /// Monitors and program options (user decision 2026-12-16: the Monitors
+    /// and General tabs are one tab named "System").
+    System,
+    Format,
     Position,
     Appearance,
-    Format,
-    General,
 }
 
 /// Which settings the Position tab changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Target {
     Defaults,
     /// Index in the monitor list.
@@ -77,6 +78,15 @@ pub struct SettingsState {
     background_hex: String,
 }
 
+/// Tabs in the order of the tab bar. Format is second (user decision
+/// 2026-12-16).
+const TABS: [(Tab, &str); 4] = [
+    (Tab::System, "System"),
+    (Tab::Format, "Format"),
+    (Tab::Position, "Position"),
+    (Tab::Appearance, "Appearance"),
+];
+
 /// Which part of the clock settings a tab shows.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Part {
@@ -97,7 +107,7 @@ impl SettingsState {
             monitors,
             fonts,
             preview,
-            tab: Tab::Monitors,
+            tab: Tab::System,
             target: Target::Defaults,
             font_filter: String::new(),
             font_shown: String::new(),
@@ -119,13 +129,7 @@ impl SettingsState {
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                for (tab, text) in [
-                    (Tab::Monitors, "Monitors"),
-                    (Tab::Position, "Position"),
-                    (Tab::Appearance, "Appearance"),
-                    (Tab::Format, "Format"),
-                    (Tab::General, "General"),
-                ] {
+                for (tab, text) in TABS {
                     ui.selectable_value(&mut self.tab, tab, text);
                 }
             });
@@ -133,17 +137,26 @@ impl SettingsState {
         });
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Monitors => self.monitors_tab(ui),
+            Tab::System => self.system_tab(ui),
+            Tab::Format => self.clock_settings_tab(ui, Part::Format),
             Tab::Position => self.clock_settings_tab(ui, Part::Position),
             Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
-            Tab::Format => self.clock_settings_tab(ui, Part::Format),
-            Tab::General => self.general_tab(ui),
         });
 
         self.config != before
     }
 
-    fn monitors_tab(&mut self, ui: &mut Ui) {
+    fn system_tab(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("system")
+            .show(ui, |ui| {
+                self.monitors_section(ui);
+                ui.add_space(16.0);
+                self.general_section(ui);
+            });
+    }
+
+    fn monitors_section(&mut self, ui: &mut Ui) {
         ui.heading("Monitors");
         ui.label("Select the monitors that show a clock. Changes apply at once.");
         ui.add_space(8.0);
@@ -327,8 +340,12 @@ impl SettingsState {
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Custom time format");
+                // Fixed ids: the note under "Show seconds" appears with the
+                // first typed letter, and an automatic id would then change
+                // and the field would lose the focus (M4c test).
                 ui.add(
                     egui::TextEdit::singleline(&mut s.time_format)
+                        .id(format_field_id("time", self.target))
                         .hint_text("Empty: regional format")
                         .desired_width(200.0),
                 );
@@ -336,6 +353,7 @@ impl SettingsState {
                 ui.label("Custom date format");
                 ui.add(
                     egui::TextEdit::singleline(&mut s.date_format)
+                        .id(format_field_id("date", self.target))
                         .hint_text("Empty: regional format")
                         .desired_width(200.0),
                 );
@@ -356,8 +374,9 @@ impl SettingsState {
             );
         }
         ui.add_space(8.0);
+        // Closed at start (user decision 2026-12-16).
         egui::CollapsingHeader::new("Format patterns")
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 egui::Grid::new("patterns")
                     .num_columns(4)
@@ -387,6 +406,7 @@ impl SettingsState {
                     // a text field in a drop-down closes it on click (M4b test).
                     ui.add(
                         egui::TextEdit::singleline(&mut self.font_filter)
+                            .id(egui::Id::unique("font search"))
                             .hint_text("Search fonts")
                             .desired_width(260.0),
                     );
@@ -503,7 +523,7 @@ impl SettingsState {
         ui.weak("Text size is in points at 100 % Windows scaling.");
     }
 
-    fn general_tab(&mut self, ui: &mut Ui) {
+    fn general_section(&mut self, ui: &mut Ui) {
         ui.heading("General");
         ui.checkbox(
             &mut self.config.hide_on_fullscreen,
@@ -513,6 +533,12 @@ impl SettingsState {
         ui.add_space(8.0);
         ui.label("Start at sign-in comes in build M5.");
     }
+}
+
+/// Id of a custom format field. Fixed, so that the focus stays while the
+/// layout above the field changes.
+fn format_field_id(kind: &str, target: Target) -> egui::Id {
+    egui::Id::unique(("format field", kind, target))
 }
 
 /// Windows format patterns for the help list (pattern, meaning).
@@ -767,13 +793,7 @@ mod tests {
             return;
         };
         let mut state = state();
-        for tab in [
-            Tab::Monitors,
-            Tab::Position,
-            Tab::Appearance,
-            Tab::Format,
-            Tab::General,
-        ] {
+        for (tab, _) in TABS {
             for target in [Target::Defaults, Target::Monitor(0), Target::Monitor(7)] {
                 state.tab = tab;
                 state.target = target;
@@ -791,6 +811,53 @@ mod tests {
             }
         }
         assert_eq!(state.config, Config::default());
+    }
+
+    #[test]
+    fn time_format_field_keeps_focus_while_typing() {
+        // M4c test: after the first letter the field lost the focus, because
+        // the note under "Show seconds" appeared above it.
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.tab = Tab::Format;
+        state.target = Target::Defaults;
+        let id = format_field_id("time", Target::Defaults);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        ctx.memory_mut(|m| m.request_focus(id));
+        for letter in ["H", "H", ":", "m", "m"] {
+            // The letter, then a pass without input (the new layout).
+            for events in [vec![egui::Event::Text(letter.into())], Vec::new()] {
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    state.ui(ui);
+                });
+                output.textures_delta.clear();
+                assert!(
+                    ctx.memory(|m| m.has_focus(id)),
+                    "focus lost at '{}'",
+                    state.config.defaults.time_format
+                );
+            }
+        }
+        assert_eq!(state.config.defaults.time_format, "HH:mm");
+    }
+
+    #[test]
+    fn tab_order_is_system_format_position_appearance() {
+        let order: Vec<Tab> = TABS.iter().map(|(tab, _)| *tab).collect();
+        assert_eq!(
+            order,
+            [Tab::System, Tab::Format, Tab::Position, Tab::Appearance]
+        );
+        assert_eq!(TABS[0].1, "System");
     }
 
     #[test]
