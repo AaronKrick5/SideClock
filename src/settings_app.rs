@@ -7,7 +7,7 @@
 //! - then tells the clock program to read the settings file again,
 //! - reads the file again when the clock program changes it (clock menu).
 
-use crate::config::{self, Config};
+use crate::config::{self, ClockSettings, Config};
 use crate::icon;
 use crate::logging;
 use crate::monitors;
@@ -24,6 +24,9 @@ const FILE_CHECK: Duration = Duration::from_secs(1);
 
 /// Fonts that the window uses, in order. They come with Windows.
 const FONT_FILES: [&str; 2] = ["segoeui.ttf", "arial.ttf"];
+/// Second font for signs that the main font does not have (the favorite
+/// stars). Comes with Windows. If it is missing, the stars show as boxes.
+const SYMBOL_FONT_FILE: &str = "seguisym.ttf";
 
 fn log(text: &str) {
     logging::log(&win::timestamp(), &format!("settings window: {text}"));
@@ -109,7 +112,7 @@ fn read_config(path: &Path) -> Config {
 }
 
 /// Preview in the Format tab: the same text as the clock makes.
-fn preview(config: &Config) -> FormatPreview {
+fn preview(config: &ClockSettings) -> FormatPreview {
     let made = crate::app::make_clock_text(config);
     FormatPreview {
         text: made.text,
@@ -122,12 +125,21 @@ fn modified_time(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+fn font_dir() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from)
+        .join("Fonts")
+}
+
+fn load_symbol_font() -> Option<Vec<u8>> {
+    std::fs::read(font_dir().join(SYMBOL_FONT_FILE)).ok()
+}
+
 fn load_font() -> Option<Vec<u8>> {
-    let windir =
-        std::env::var_os("WINDIR").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+    let dir = font_dir();
     FONT_FILES
         .iter()
-        .find_map(|name| std::fs::read(windir.join("Fonts").join(name)).ok())
+        .find_map(|name| std::fs::read(dir.join(name)).ok())
 }
 
 fn set_font(ctx: &egui::Context, bytes: Vec<u8>) {
@@ -135,8 +147,16 @@ fn set_font(ctx: &egui::Context, bytes: Vec<u8>) {
     fonts
         .font_data
         .insert("system".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    let mut order = vec!["system".to_string()];
+    if let Some(symbols) = load_symbol_font() {
+        fonts.font_data.insert(
+            "symbols".into(),
+            Arc::new(egui::FontData::from_owned(symbols)),
+        );
+        order.push("symbols".into());
+    }
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.insert(family, vec!["system".into()]);
+        fonts.families.insert(family, order.clone());
     }
     ctx.set_fonts(fonts);
 }

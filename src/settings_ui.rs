@@ -27,7 +27,7 @@ pub struct FormatPreview {
 
 /// Function that makes the preview. On Windows it calls the Windows format
 /// functions; in tests it is a simple stand-in.
-pub type PreviewFn = Box<dyn Fn(&Config) -> FormatPreview>;
+pub type PreviewFn = Box<dyn Fn(&ClockSettings) -> FormatPreview>;
 
 /// One connected monitor, as the settings window shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,10 +78,11 @@ pub struct SettingsState {
 }
 
 /// Which part of the clock settings a tab shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Part {
     Position,
     Appearance,
+    Format,
 }
 
 impl SettingsState {
@@ -135,7 +136,7 @@ impl SettingsState {
             Tab::Monitors => self.monitors_tab(ui),
             Tab::Position => self.clock_settings_tab(ui, Part::Position),
             Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
-            Tab::Format => self.format_tab(ui),
+            Tab::Format => self.clock_settings_tab(ui, Part::Format),
             Tab::General => self.general_tab(ui),
         });
 
@@ -205,6 +206,7 @@ impl SettingsState {
         ui.heading(match part {
             Part::Position => "Position",
             Part::Appearance => "Appearance",
+            Part::Format => "Format",
         });
 
         // Choice of the settings to change.
@@ -218,7 +220,7 @@ impl SettingsState {
         let current = target_text(self, self.target);
         ui.horizontal(|ui| {
             ui.label("Settings for:");
-            egui::ComboBox::from_id_salt(("target", part == Part::Position))
+            egui::ComboBox::from_id_salt(("target", part))
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.target, Target::Defaults, "Default settings");
@@ -273,6 +275,7 @@ impl SettingsState {
         match part {
             Part::Position => position_controls(ui, &mut settings),
             Part::Appearance => self.appearance_controls(ui, &mut settings),
+            Part::Format => self.format_controls(ui, &mut settings),
         }
         ui.add_space(12.0);
 
@@ -281,6 +284,7 @@ impl SettingsState {
                 let (button, reset): (&str, fn(&mut ClockSettings)) = match part {
                     Part::Position => ("Reset the default position", reset_position),
                     Part::Appearance => ("Reset the default appearance", reset_appearance),
+                    Part::Format => ("Reset the default format", reset_format),
                 };
                 if ui.button(button).clicked() {
                     reset(&mut settings);
@@ -306,33 +310,32 @@ impl SettingsState {
         }
     }
 
-    fn format_tab(&mut self, ui: &mut Ui) {
-        ui.heading("Format");
-        ui.checkbox(&mut self.config.show_date, "Show date");
-        let custom_time = crate::timefmt::used_time_pattern(&self.config.time_format).is_some();
+    fn format_controls(&mut self, ui: &mut Ui, s: &mut ClockSettings) {
+        ui.checkbox(&mut s.show_date, "Show date");
+        let custom_time = crate::timefmt::used_time_pattern(&s.time_format).is_some();
         ui.add_enabled_ui(!custom_time, |ui| {
-            ui.checkbox(&mut self.config.show_seconds, "Show seconds");
+            ui.checkbox(&mut s.show_seconds, "Show seconds");
         });
         if custom_time {
             ui.weak("A custom time format is set. The format decides about seconds.");
         }
         ui.add_space(8.0);
 
-        let preview = (self.preview)(&self.config);
+        let preview = (self.preview)(s);
         egui::Grid::new("formats")
             .num_columns(2)
             .spacing([16.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Custom time format");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.config.time_format)
+                    egui::TextEdit::singleline(&mut s.time_format)
                         .hint_text("Empty: regional format")
                         .desired_width(200.0),
                 );
                 ui.end_row();
                 ui.label("Custom date format");
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.config.date_format)
+                    egui::TextEdit::singleline(&mut s.date_format)
                         .hint_text("Empty: regional format")
                         .desired_width(200.0),
                 );
@@ -388,29 +391,83 @@ impl SettingsState {
                             .desired_width(260.0),
                     );
                     let filter = self.font_filter.to_lowercase();
+                    let matches =
+                        |name: &String| filter.is_empty() || name.to_lowercase().contains(&filter);
+                    // Sections at the top (user decision 2026-12-15): favorites
+                    // (star button) and the fonts that the clocks use now.
+                    let favorites: Vec<String> = self
+                        .config
+                        .favorite_fonts
+                        .iter()
+                        .filter(|n| matches(n))
+                        .cloned()
+                        .collect();
+                    let in_use: Vec<String> = self
+                        .config
+                        .fonts_in_use()
+                        .into_iter()
+                        .filter(|n| matches(n))
+                        .collect();
+                    let all: Vec<String> =
+                        self.fonts.iter().filter(|n| matches(n)).cloned().collect();
                     // Scroll to the selected font when it changes from outside
                     // the list (first view, other monitor, reset).
                     let scroll = self.font_shown != s.font;
+                    let mut toggled: Option<String> = None;
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("fonts")
-                            .max_height(150.0)
-                            .min_scrolled_height(150.0)
+                            .max_height(200.0)
+                            .min_scrolled_height(200.0)
                             .show(ui, |ui| {
-                                ui.set_width(250.0);
-                                for name in &self.fonts {
-                                    if !filter.is_empty() && !name.to_lowercase().contains(&filter)
-                                    {
+                                ui.set_width(270.0);
+                                let sections = [
+                                    ("Favorites", &favorites, false),
+                                    ("In use", &in_use, false),
+                                    ("All fonts", &all, true),
+                                ];
+                                for (title, names, scroll_here) in sections {
+                                    if names.is_empty() {
                                         continue;
                                     }
-                                    let response =
-                                        ui.selectable_value(&mut s.font, name.clone(), name);
-                                    if scroll && *name == s.font {
-                                        response.scroll_to_me(Some(egui::Align::Center));
+                                    ui.label(egui::RichText::new(title).strong());
+                                    for name in names {
+                                        ui.horizontal(|ui| {
+                                            let favorite =
+                                                self.config.favorite_fonts.contains(name);
+                                            let star = if favorite { "★" } else { "☆" };
+                                            let hint = if favorite {
+                                                "Remove from favorites"
+                                            } else {
+                                                "Add to favorites"
+                                            };
+                                            if ui
+                                                .add(egui::Button::new(star).frame(false))
+                                                .on_hover_text(hint)
+                                                .clicked()
+                                            {
+                                                toggled = Some(name.clone());
+                                            }
+                                            let response = ui.selectable_value(
+                                                &mut s.font,
+                                                name.clone(),
+                                                name,
+                                            );
+                                            if scroll && scroll_here && *name == s.font {
+                                                response.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                        });
                                     }
+                                    ui.add_space(4.0);
+                                }
+                                if all.is_empty() {
+                                    ui.weak("No font matches the search.");
                                 }
                             });
                     });
+                    if let Some(name) = toggled {
+                        toggle_favorite(&mut self.config.favorite_fonts, &name);
+                    }
                     self.font_shown = s.font.clone();
                     if !self.fonts.is_empty() && !self.fonts.contains(&s.font) {
                         ui.weak("This font is not installed. Windows uses a similar font.");
@@ -483,6 +540,24 @@ fn reset_position(s: &mut ClockSettings) {
     s.offset_x = d.offset_x;
     s.offset_y = d.offset_y;
     s.text_align = d.text_align;
+}
+
+fn reset_format(s: &mut ClockSettings) {
+    let d = ClockSettings::default();
+    s.show_date = d.show_date;
+    s.show_seconds = d.show_seconds;
+    s.time_format = d.time_format;
+    s.date_format = d.date_format;
+}
+
+/// Add a font to the favorites, or remove it. The list stays sorted.
+fn toggle_favorite(favorites: &mut Vec<String>, name: &str) {
+    if let Some(i) = favorites.iter().position(|n| n == name) {
+        favorites.remove(i);
+    } else {
+        favorites.push(name.to_string());
+        favorites.sort_by_key(|n| n.to_lowercase());
+    }
 }
 
 fn reset_appearance(s: &mut ClockSettings) {
@@ -608,12 +683,35 @@ mod tests {
             Config::default(),
             monitors(),
             vec!["Arial".into(), "Segoe UI Semibold".into()],
-            Box::new(|c: &Config| FormatPreview {
+            Box::new(|c: &ClockSettings| FormatPreview {
                 text: format!("12:34\n{}", c.date_format),
                 time_problem: (c.time_format == "bad").then(|| "bad".to_string()),
                 date_problem: None,
             }),
         )
+    }
+
+    #[test]
+    fn favorites_toggle_and_stay_sorted() {
+        let mut f = vec![];
+        toggle_favorite(&mut f, "Jost");
+        toggle_favorite(&mut f, "arial");
+        assert_eq!(f, vec!["arial".to_string(), "Jost".to_string()]);
+        toggle_favorite(&mut f, "Jost");
+        assert_eq!(f, vec!["arial".to_string()]);
+    }
+
+    #[test]
+    fn reset_format_changes_only_the_format() {
+        let mut s = ClockSettings {
+            show_date: false,
+            time_format: "HH".into(),
+            font_size: 20,
+            ..ClockSettings::default()
+        };
+        reset_format(&mut s);
+        assert!(s.show_date);
+        assert_eq!((s.time_format.as_str(), s.font_size), ("", 20));
     }
 
     #[test]

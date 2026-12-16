@@ -123,6 +123,17 @@ pub struct ClockSettings {
     pub background_color: Rgb,
     /// Opacity of the background, 0 (none) to 100 (solid).
     pub background_opacity: u8,
+    /// Show the date below the time. Default on (user decision 2026-12-15).
+    pub show_date: bool,
+    /// Show seconds in the time. Default on (user decision 2026-12-15).
+    /// Not used when a valid `time_format` is set: the pattern decides.
+    pub show_seconds: bool,
+    /// Custom time format in the Windows pattern style, for example
+    /// `HH:mm:ss`. Empty: the Windows regional format.
+    pub time_format: String,
+    /// Custom date format in the Windows pattern style, for example
+    /// `ddd d MMM`. Empty: the Windows short date format.
+    pub date_format: String,
 }
 
 impl Default for ClockSettings {
@@ -139,6 +150,10 @@ impl Default for ClockSettings {
             background_color: Rgb::BLACK,
             // 67 % is about 170 of 255, the background of builds M1 to M4a.
             background_opacity: 67,
+            show_date: true,
+            show_seconds: true,
+            time_format: String::new(),
+            date_format: String::new(),
         }
     }
 }
@@ -193,26 +208,54 @@ pub struct Config {
     /// The user can change this option.
     #[serde(default = "default_true")]
     pub hide_on_fullscreen: bool,
-    /// Show the date below the time. Default on (user decision 2026-12-15).
-    #[serde(default = "default_true")]
-    pub show_date: bool,
-    /// Show seconds in the time. Default on (user decision 2026-12-15).
-    /// Not used when `time_format` is set: the pattern decides.
-    #[serde(default = "default_true")]
-    pub show_seconds: bool,
-    /// Custom time format in the Windows pattern style, for example
-    /// `HH:mm:ss`. Empty: the Windows regional format.
+    /// Fonts that the user marked as favorites in the settings window.
     #[serde(default)]
-    pub time_format: String,
-    /// Custom date format in the Windows pattern style, for example
-    /// `ddd d MMM`. Empty: the Windows short date format.
-    #[serde(default)]
-    pub date_format: String,
+    pub favorite_fonts: Vec<String>,
     /// Default settings for all clocks (FR-23). A monitor can have its own.
     #[serde(default)]
     pub defaults: ClockSettings,
     #[serde(default)]
     pub monitors: Vec<MonitorSetting>,
+}
+
+/// Names of the format settings that were one setting for all clocks up to
+/// build M4b2 and are now part of the clock settings (user decision
+/// 2026-12-15: date, seconds, and formats per monitor).
+const FORMAT_KEYS: [&str; 4] = ["show_date", "show_seconds", "time_format", "date_format"];
+
+/// Move the format settings of a file from builds M3 to M4b2 into the default
+/// settings and into each monitor's own settings, so that nothing the user
+/// set is lost. Values that are already in the new place are kept.
+fn move_format_settings(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(root) = value.as_object_mut() else {
+        return value;
+    };
+    let old: Vec<(&str, serde_json::Value)> = FORMAT_KEYS
+        .iter()
+        .filter_map(|&k| root.remove(k).map(|v| (k, v)))
+        .collect();
+    if old.is_empty() {
+        return value;
+    }
+    let fill = |target: &mut serde_json::Value| {
+        if let Some(object) = target.as_object_mut() {
+            for (key, v) in &old {
+                object.entry(*key).or_insert_with(|| v.clone());
+            }
+        }
+    };
+    fill(
+        root.entry("defaults")
+            .or_insert_with(|| serde_json::Value::Object(Default::default())),
+    );
+    if let Some(serde_json::Value::Array(monitors)) = root.get_mut("monitors") {
+        for m in monitors.iter_mut() {
+            if let Some(custom) = m.get_mut("custom") {
+                fill(custom);
+            }
+        }
+    }
+    value
 }
 
 fn default_true() -> bool {
@@ -224,10 +267,7 @@ impl Default for Config {
         Config {
             version: CURRENT_VERSION,
             hide_on_fullscreen: true,
-            show_date: true,
-            show_seconds: true,
-            time_format: String::new(),
-            date_format: String::new(),
+            favorite_fonts: Vec::new(),
             defaults: ClockSettings::default(),
             monitors: Vec::new(),
         }
@@ -438,10 +478,22 @@ impl Config {
             1 => serde_json::from_value::<ConfigV1>(value)
                 .map(Config::from)
                 .map_err(|e| format!("cannot understand version 1 file: {e}")),
-            2 => serde_json::from_value::<Config>(value)
+            2 => serde_json::from_value::<Config>(move_format_settings(value))
                 .map_err(|e| format!("cannot understand file: {e}")),
             newer => Err(format!("file version {newer} is newer than this program")),
         }
+    }
+
+    /// The names of the fonts that the clocks use: the default settings and
+    /// the own settings of each monitor. Sorted, each name one time.
+    pub fn fonts_in_use(&self) -> Vec<String> {
+        let mut fonts: Vec<String> = std::iter::once(&self.defaults)
+            .chain(self.monitors.iter().filter_map(|m| m.custom.as_ref()))
+            .map(|s| s.font.clone())
+            .collect();
+        fonts.sort_by_key(|n| n.to_lowercase());
+        fonts.dedup();
+        fonts
     }
 
     /// Read the settings file again after the settings window changed it.
@@ -508,22 +560,72 @@ mod tests {
         let text = r#"{"version":2,"hide_on_fullscreen":false,"monitors":[]}"#;
         let c = Config::parse(text).unwrap();
         assert!(!c.hide_on_fullscreen);
-        assert!(c.show_date);
-        assert!(c.show_seconds);
-        assert_eq!(c.time_format, "");
-        assert_eq!(c.date_format, "");
+        assert!(c.defaults.show_date);
+        assert!(c.defaults.show_seconds);
+        assert_eq!(c.defaults.time_format, "");
+        assert_eq!(c.defaults.date_format, "");
     }
 
     #[test]
     fn format_settings_are_saved_and_read() {
         let c = Config {
-            show_date: false,
-            time_format: "HH:mm".into(),
-            date_format: "ddd d MMM".into(),
+            defaults: ClockSettings {
+                show_date: false,
+                time_format: "HH:mm".into(),
+                date_format: "ddd d MMM".into(),
+                ..ClockSettings::default()
+            },
+            favorite_fonts: vec!["Arial".into()],
             ..Config::default()
         };
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(Config::parse(&text).unwrap(), c);
+    }
+
+    #[test]
+    fn format_settings_of_build_m4b2_move_to_clock_settings() {
+        // One setting for all clocks, a monitor with own settings (no format
+        // fields yet), and a monitor that uses the default settings.
+        let text = r#"{"version":2,"show_date":false,"show_seconds":false,"time_format":"HH:mm","date_format":"d MMM",
+            "defaults":{"font":"Arial"},
+            "monitors":[{"model":"gsm7727","instance":"a","enabled":true,"name":"LG","custom":{"font":"Jost"}},
+                        {"model":"dela246","instance":"b","enabled":true,"name":"Dell"}]}"#;
+        let c = Config::parse(text).unwrap();
+        for s in [
+            c.defaults.clone(),
+            c.clock_settings("gsm7727", "a", 1),
+            c.clock_settings("dela246", "b", 1),
+        ] {
+            assert!(!s.show_date);
+            assert!(!s.show_seconds);
+            assert_eq!(
+                (s.time_format.as_str(), s.date_format.as_str()),
+                ("HH:mm", "d MMM")
+            );
+        }
+        assert_eq!(c.defaults.font, "Arial");
+        assert_eq!(c.clock_settings("gsm7727", "a", 1).font, "Jost");
+        assert!(c.monitors[1].custom.is_none());
+    }
+
+    #[test]
+    fn fonts_in_use_lists_each_font_once() {
+        let mut c = Config::default();
+        c.set_custom(
+            "a",
+            "1",
+            "A",
+            1,
+            Some(ClockSettings {
+                font: "Arial".into(),
+                ..ClockSettings::default()
+            }),
+        );
+        c.set_custom("b", "1", "B", 1, Some(ClockSettings::default()));
+        assert_eq!(
+            c.fonts_in_use(),
+            vec!["Arial".to_string(), DEFAULT_FONT.to_string()]
+        );
     }
 
     #[test]
