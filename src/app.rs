@@ -228,12 +228,15 @@ fn show_menu() {
         }
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
+                // The menu changes the default settings (user decision
+                // 2026-12-15). Monitors with own settings keep their value.
+                let d = &mut app.config.defaults;
                 let (name, value) = if choice == MENU_SHOW_DATE {
-                    app.config.show_date = !app.config.show_date;
-                    ("show date", app.config.show_date)
+                    d.show_date = !d.show_date;
+                    ("show date (default settings)", d.show_date)
                 } else {
-                    app.config.show_seconds = !app.config.show_seconds;
-                    ("show seconds", app.config.show_seconds)
+                    d.show_seconds = !d.show_seconds;
+                    ("show seconds (default settings)", d.show_seconds)
                 };
                 log(&format!("option: {name} = {value}"));
                 app.save();
@@ -553,16 +556,12 @@ impl App {
         changed
     }
 
-    /// The clock text for this moment: time line and, if selected, date line.
-    /// A custom format that Windows cannot use is replaced by the regional
-    /// format, and the problem is written to the log one time.
-    fn clock_text(&mut self) -> String {
-        let made = make_clock_text(&self.config);
-        let problem = [made.time_problem, made.date_problem]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", ");
+    /// Write format problems to the log one time (until they change).
+    fn log_format_problems(&mut self, problems: Vec<String>) {
+        let mut problems = problems;
+        problems.sort();
+        problems.dedup();
+        let problem = problems.join(", ");
         if problem != self.logged_format_problem {
             if !problem.is_empty() {
                 log(&format!(
@@ -571,18 +570,22 @@ impl App {
             }
             self.logged_format_problem = problem;
         }
-        made.text
     }
 
     /// Draw the current time on all clock windows at their monitor positions.
     fn draw_all(&mut self) {
-        let text = self.clock_text();
+        let mut problems = Vec::new();
         for clock in &self.clocks {
             let monitor = self.monitors.iter().find(|m| m.runtime_key() == clock.key);
             match monitor {
                 Some(_) if clock.hidden_for_fullscreen => clock.window.hide(),
                 Some(monitor) => {
                     let settings = self.settings_for(monitor);
+                    // Each monitor can have its own date, seconds, and formats.
+                    let made = make_clock_text(&settings);
+                    problems.extend(made.time_problem);
+                    problems.extend(made.date_problem);
+                    let text = made.text;
                     if let Err(error) =
                         clock
                             .window
@@ -600,13 +603,20 @@ impl App {
                 None => clock.window.hide(),
             }
         }
+        self.log_format_problems(problems);
     }
 
     /// Set the timer to the start of the next minute.
     fn arm_timer(&self) {
         // A small extra time makes sure that the minute has changed.
         let now = win::local_now();
-        let per_second = timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds);
+        // Each second if one clock shows seconds, else each minute.
+        let per_second = self
+            .monitors
+            .iter()
+            .filter(|m| self.clocks.iter().any(|c| c.key == m.runtime_key()))
+            .map(|m| self.settings_for(m))
+            .any(|s| timefmt::seconds_shown(&s.time_format, s.show_seconds));
         win::set_tick_timer(
             timefmt::ms_to_next_tick(now.second(), now.millisecond(), per_second) + 20,
         );
@@ -675,21 +685,22 @@ impl App {
         items.push(separator());
         items.push(MenuItem {
             id: MENU_SHOW_DATE,
-            label: "Show date".into(),
-            checked: self.config.show_date,
+            label: "Show date (default settings)".into(),
+            checked: self.config.defaults.show_date,
             enabled: true,
             separator: false,
         });
         // With a custom time format, the pattern decides about seconds.
-        let custom_time = timefmt::used_time_pattern(&self.config.time_format).is_some();
+        let d = &self.config.defaults;
+        let custom_time = timefmt::used_time_pattern(&d.time_format).is_some();
         items.push(MenuItem {
             id: MENU_SHOW_SECONDS,
             label: if custom_time {
-                "Show seconds (set by custom time format)".into()
+                "Show seconds (default settings; set by custom time format)".into()
             } else {
-                "Show seconds".into()
+                "Show seconds (default settings)".into()
             },
-            checked: timefmt::seconds_shown(&self.config.time_format, self.config.show_seconds),
+            checked: timefmt::seconds_shown(&d.time_format, d.show_seconds),
             enabled: !custom_time,
             separator: false,
         });
@@ -744,7 +755,7 @@ pub struct ClockText {
 
 /// Make the clock text with the settings. Also used for the preview in the
 /// settings window, so the preview is always the same as the clock.
-pub fn make_clock_text(config: &Config) -> ClockText {
+pub fn make_clock_text(config: &ClockSettings) -> ClockText {
     let now = win::local_now();
     let mut time_problem = None;
     let mut date_problem = None;
@@ -804,10 +815,9 @@ fn describe_config(c: &Config) -> String {
             ));
         }
     }
-    parts.push(format!(
-        "time format = '{}', date format = '{}'",
-        c.time_format, c.date_format
-    ));
+    if !c.favorite_fonts.is_empty() {
+        parts.push(format!("favorite fonts = {}", c.favorite_fonts.join(", ")));
+    }
     parts.join("; ")
 }
 
@@ -839,17 +849,11 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             }
         }
     }
-    if old.time_format != new.time_format {
-        parts.push(format!("time format = '{}'", new.time_format));
-    }
-    if old.date_format != new.date_format {
-        parts.push(format!("date format = '{}'", new.date_format));
-    }
-    if old.show_date != new.show_date {
-        parts.push(format!("show date = {}", new.show_date));
-    }
-    if old.show_seconds != new.show_seconds {
-        parts.push(format!("show seconds = {}", new.show_seconds));
+    if old.favorite_fonts != new.favorite_fonts {
+        parts.push(format!(
+            "favorite fonts = {}",
+            new.favorite_fonts.join(", ")
+        ));
     }
     if old.hide_on_fullscreen != new.hide_on_fullscreen {
         parts.push(format!("hide for full-screen = {}", new.hide_on_fullscreen));
@@ -868,12 +872,16 @@ fn describe_settings(s: &ClockSettings) -> String {
     )
     .to_lowercase();
     format!(
-        "{position}, font '{}' {} pt, color {} on {} at {} %",
+        "{position}, font '{}' {} pt, color {} on {} at {} %, date={}, seconds={}, time format '{}', date format '{}'",
         s.font,
         s.font_size,
         s.text_color.to_hex(),
         s.background_color.to_hex(),
-        s.background_opacity
+        s.background_opacity,
+        s.show_date,
+        s.show_seconds,
+        s.time_format,
+        s.date_format
     )
 }
 
