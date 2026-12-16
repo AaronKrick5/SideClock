@@ -32,6 +32,11 @@ const MAX_RETRIES: u32 = 30;
 /// 2026-12-15: off by default for users).
 const DETAILED_LOG_AT_START: bool = true;
 
+/// DEVELOPMENT: a menu item that makes an internal error, to test the
+/// self-restart (build M5). RELEASE TO-DO: set to false.
+const TEST_ERROR_MENU: bool = true;
+const MENU_TEST_ERROR: usize = 9;
+
 /// One clock window and its state.
 struct Clock {
     /// Runtime key of the monitor of this window.
@@ -400,6 +405,10 @@ fn show_menu() {
                 app.draw_all();
                 app.arm_timer();
             });
+        }
+        MENU_TEST_ERROR if TEST_ERROR_MENU => {
+            log("test: internal error from the menu");
+            panic!("test of the self-restart (development menu item)");
         }
         MENU_DETAILED_LOG => {
             with_app(|app| {
@@ -921,6 +930,15 @@ impl App {
             enabled: true,
             separator: false,
         });
+        if TEST_ERROR_MENU {
+            items.push(MenuItem {
+                id: MENU_TEST_ERROR,
+                label: "Test: internal error (development)".into(),
+                checked: false,
+                enabled: true,
+                separator: false,
+            });
+        }
         items.push(MenuItem {
             id: MENU_SETTINGS,
             label: "Settings...".into(),
