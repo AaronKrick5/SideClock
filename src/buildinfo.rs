@@ -6,8 +6,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Processor type that this build is for (for example `x86_64` or `aarch64`).
 pub const ARCH: &str = std::env::consts::ARCH;
 
-/// Name of the development build.
-pub const BUILD_NAME: &str = "M5c";
+/// Name of a test build (for example "RC1"). Empty for a release.
+pub const BUILD_NAME: &str = "RC1";
 
 /// Project page on GitHub (from Cargo.toml).
 pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
@@ -20,7 +20,11 @@ pub const SPONSOR_URL: &str = "https://github.com/sponsors/AaronKrick5";
 
 /// One short text that identifies the build.
 pub fn summary() -> String {
-    format!("SideClock {VERSION} ({ARCH}), build {BUILD_NAME}")
+    if BUILD_NAME.is_empty() {
+        format!("SideClock {VERSION} ({ARCH})")
+    } else {
+        format!("SideClock {VERSION} ({ARCH}), build {BUILD_NAME}")
+    }
 }
 
 #[cfg(test)]

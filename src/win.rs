@@ -38,6 +38,12 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, HMONITOR, LOGFONTW, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
+use windows::Win32::Networking::WinHttp::{
+    INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{
@@ -55,8 +61,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -78,6 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONWARNING};
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 // ---------------------------------------------------------------------------
@@ -108,8 +115,15 @@ pub enum Event {
     Foreground,
     /// The program was started a second time: open the settings window.
     OpenSettings,
-    /// Time for the hourly health line in the log.
+    /// Time for the hourly health line in the log (also the hourly check
+    /// whether an update check is due).
     Health,
+    /// Time for the first update check after start.
+    UpdateCheckTime,
+    /// A background update check or download has a result.
+    UpdateResult,
+    /// The user clicked the update balloon of the tray icon.
+    BalloonClick,
 }
 
 type Handler = fn(Event);
@@ -127,6 +141,7 @@ const TIMER_RETRY: usize = 3;
 const TIMER_FULLSCREEN: usize = 4;
 const TIMER_KEEP_FRONT: usize = 5;
 const TIMER_HEALTH: usize = 6;
+const TIMER_UPDATE_START: usize = 7;
 /// One health line in the log each hour (user decision 2026-12-16).
 const HEALTH_MS: u32 = 3_600_000;
 /// Time between the small checks that keep a clock in front of an "always on
@@ -146,6 +161,7 @@ const WM_APP_REBUILD: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 4;
 const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 5;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 6;
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 7;
 
 /// Identifier of the tray icon of this program.
 const TRAY_ICON_ID: u32 = 1;
@@ -498,6 +514,17 @@ unsafe extern "system" fn controller_proc(
             dispatch(Event::Health);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_UPDATE_START => {
+            // One time only.
+            // SAFETY: valid window handle and timer identifier.
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_UPDATE_START) };
+            dispatch(Event::UpdateCheckTime);
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_RESULT => {
+            dispatch(Event::UpdateResult);
+            LRESULT(0)
+        }
         WM_APP_SETTINGS_CHANGED => {
             dispatch(Event::SettingsChanged);
             LRESULT(0)
@@ -515,6 +542,8 @@ unsafe extern "system" fn controller_proc(
             let action = (lparam.0 as u32) & 0xFFFF;
             if action == WM_RBUTTONUP || action == WM_LBUTTONUP || action == WM_CONTEXTMENU {
                 dispatch(Event::Menu);
+            } else if action == NIN_BALLOONUSERCLICK {
+                dispatch(Event::BalloonClick);
             }
             LRESULT(0)
         }
@@ -906,6 +935,22 @@ pub fn ask_yes_no(title: &str, text: &str) -> bool {
             &text,
             &title,
             MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    answer == IDYES
+}
+
+/// Yes/No question with a warning sign. "No" is the default button.
+pub fn ask_warning(title: &str, text: &str) -> bool {
+    let title = HSTRING::from(title);
+    let text = HSTRING::from(text);
+    // SAFETY: see `message_box`.
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            &text,
+            &title,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
     answer == IDYES
@@ -2007,4 +2052,159 @@ pub fn update_start_at_sign_in_path() -> Option<String> {
         return None;
     }
     write_run_value().ok().map(|()| old)
+}
+
+// ---------------------------------------------------------------------------
+// Updates and removal (build M6)
+// ---------------------------------------------------------------------------
+
+/// Ask for an `Event::UpdateCheckTime` after `milliseconds`.
+pub fn schedule_update_check(milliseconds: u32) {
+    if let Some(hwnd) = controller() {
+        // SAFETY: valid window handle, no callback function.
+        unsafe { SetTimer(Some(hwnd), TIMER_UPDATE_START, milliseconds, None) };
+    }
+}
+
+/// Tell the message loop that a background update task has a result. Can
+/// be called from any thread.
+pub fn post_update_result() {
+    if let Some(hwnd) = controller() {
+        // SAFETY: posting a message with no pointers is safe.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_UPDATE_RESULT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Show a balloon notification at the tray icon (user decision 2026-12-16).
+/// A click on it gives `Event::BalloonClick`.
+pub fn tray_balloon(title: &str, text: &str) -> bool {
+    let Some(hwnd) = controller() else {
+        return false;
+    };
+    let mut data = tray_data(hwnd);
+    data.uFlags |= NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    for (target, source) in data
+        .szInfoTitle
+        .iter_mut()
+        .take(63)
+        .zip(title.encode_utf16())
+    {
+        *target = source;
+    }
+    for (target, source) in data.szInfo.iter_mut().take(255).zip(text.encode_utf16()) {
+        *target = source;
+    }
+    // SAFETY: valid structure for this call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+}
+
+/// Closes a WinHTTP handle when dropped.
+struct Internet(*mut c_void);
+
+impl Drop for Internet {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: a handle from WinHttpOpen, WinHttpConnect, or WinHttpOpenRequest.
+            let _ = unsafe { WinHttpCloseHandle(self.0) };
+        }
+    }
+}
+
+/// Read a file over HTTPS (Windows WinHTTP: system TLS and proxy settings).
+/// Redirects are followed. At most `max_bytes` are read. Blocks: call it
+/// from a background thread.
+pub fn https_get(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let (host, path) =
+        crate::update::split_https(url).ok_or_else(|| format!("not an https address: {url}"))?;
+    let agent = HSTRING::from(format!("SideClock/{}", crate::buildinfo::VERSION));
+    // SAFETY: valid strings that live until each call returns; handles are
+    // closed by `Internet`; buffers are local values.
+    unsafe {
+        let session = Internet(WinHttpOpen(
+            &agent,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("network: cannot start".into());
+        }
+        let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000);
+        let connection = Internet(WinHttpConnect(
+            session.0,
+            &HSTRING::from(host.as_str()),
+            INTERNET_DEFAULT_HTTPS_PORT,
+            0,
+        ));
+        if connection.0.is_null() {
+            return Err(format!("network: cannot connect to {host}"));
+        }
+        let request = Internet(WinHttpOpenRequest(
+            connection.0,
+            w!("GET"),
+            &HSTRING::from(path.as_str()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if request.0.is_null() {
+            return Err("network: cannot make the request".into());
+        }
+        let headers: Vec<u16> = "Accept: application/vnd.github+json, application/octet-stream\r\n"
+            .encode_utf16()
+            .collect();
+        WinHttpSendRequest(request.0, Some(headers.as_slice()), None, 0, 0, 0)
+            .map_err(|e| format!("network: request failed: {e}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| format!("network: no answer: {e}"))?;
+        let mut status = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut c_void),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("network: no status: {e}"))?;
+        if status != 200 {
+            return Err(format!("network: answer {status} for {url}"));
+        }
+        let mut data = Vec::new();
+        loop {
+            let mut available = 0u32;
+            WinHttpQueryDataAvailable(request.0, &mut available)
+                .map_err(|e| format!("network: read failed: {e}"))?;
+            if available == 0 {
+                break;
+            }
+            if data.len() + available as usize > max_bytes {
+                return Err(format!("network: file larger than {max_bytes} bytes"));
+            }
+            let start = data.len();
+            data.resize(start + available as usize, 0);
+            let mut read = 0u32;
+            WinHttpReadData(
+                request.0,
+                data[start..].as_mut_ptr() as *mut c_void,
+                available,
+                &mut read,
+            )
+            .map_err(|e| format!("network: read failed: {e}"))?;
+            data.truncate(start + read as usize);
+        }
+        Ok(data)
+    }
+}
+
+/// Open the folder of a file in Explorer, with the file selected.
+pub fn show_in_explorer(path: &std::path::Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
 }

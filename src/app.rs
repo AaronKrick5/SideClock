@@ -8,6 +8,7 @@ use crate::instance::{self, Running, StartAtSignIn};
 use crate::logging;
 use crate::monitors::{self, Monitor};
 use crate::timefmt::{self, PatternKind};
+use crate::update;
 use crate::win::{self, ClockWindow, Event, MenuItem};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ const MENU_HEADER: usize = 3;
 const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
 const MENU_SETTINGS: usize = 8;
+const MENU_CHECK_UPDATES: usize = 10;
 const MENU_MONITOR_BASE: usize = 100;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
@@ -60,6 +62,8 @@ struct App {
     logged_format_problem: String,
     /// Start time of this program, for the health line.
     started: std::time::Instant,
+    /// Newer release found by the update check, not installed yet.
+    update_offer: Option<update::Release>,
 }
 
 thread_local! {
@@ -164,6 +168,247 @@ fn set_panic_handler() {
     }));
 }
 
+/// First update check after start (one minute).
+const UPDATE_FIRST_CHECK_MS: u32 = 60_000;
+
+/// Name of the file with the time of the last successful update check.
+const UPDATE_CHECK_FILE: &str = "update-check.txt";
+
+/// Result of a background update task, for the message loop.
+enum UpdateOutcome {
+    Found {
+        release: update::Release,
+        manual: bool,
+    },
+    UpToDate {
+        latest: String,
+        manual: bool,
+    },
+    CheckFailed {
+        error: String,
+        manual: bool,
+    },
+    Installed {
+        tag: String,
+    },
+    InstallFailed {
+        error: String,
+        page: String,
+    },
+}
+
+static UPDATE_RESULT: std::sync::Mutex<Option<UpdateOutcome>> = std::sync::Mutex::new(None);
+static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Automatic check: only when on in the settings and a week has passed.
+fn maybe_check_for_update() {
+    let on = with_app(|app| app.config.check_updates).unwrap_or(false);
+    if !on {
+        return;
+    }
+    let last = std::fs::read_to_string(config::data_dir().join(UPDATE_CHECK_FILE))
+        .ok()
+        .and_then(|t| update::parse_last_check(&t));
+    if update::check_due(last, now_seconds()) {
+        start_update_check(false);
+    }
+}
+
+/// Ask GitHub for the newest release, in a background thread.
+fn start_update_check(manual: bool) {
+    if UPDATE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if manual {
+            win::message_box(TITLE, "An update check or download is already running.");
+        }
+        return;
+    }
+    log(&format!(
+        "update: check started ({})",
+        if manual { "menu" } else { "weekly" }
+    ));
+    std::thread::spawn(move || {
+        let outcome = match check_latest_release() {
+            Ok(release) => {
+                let _ = std::fs::write(
+                    config::data_dir().join(UPDATE_CHECK_FILE),
+                    now_seconds().to_string(),
+                );
+                let current = update::Version::parse(buildinfo::VERSION);
+                if current.is_some_and(|c| release.version.is_newer_than(&c)) {
+                    UpdateOutcome::Found { release, manual }
+                } else {
+                    UpdateOutcome::UpToDate {
+                        latest: release.tag,
+                        manual,
+                    }
+                }
+            }
+            Err(error) => UpdateOutcome::CheckFailed { error, manual },
+        };
+        finish_update_task(outcome);
+    });
+}
+
+fn check_latest_release() -> Result<update::Release, String> {
+    let data = win::https_get(update::LATEST_RELEASE_URL, 1024 * 1024)?;
+    let text = String::from_utf8(data).map_err(|_| "release data is not text".to_string())?;
+    update::parse_release(&text, buildinfo::ARCH)
+}
+
+fn finish_update_task(outcome: UpdateOutcome) {
+    if let Ok(mut slot) = UPDATE_RESULT.lock() {
+        *slot = Some(outcome);
+    }
+    UPDATE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    win::post_update_result();
+}
+
+fn handle_update_result() {
+    let Some(outcome) = UPDATE_RESULT.lock().ok().and_then(|mut slot| slot.take()) else {
+        return;
+    };
+    match outcome {
+        UpdateOutcome::Found { release, manual } => {
+            log(&format!(
+                "update: {} is available (this is {})",
+                release.tag,
+                buildinfo::VERSION
+            ));
+            let tag = release.tag.clone();
+            with_app(|app| app.update_offer = Some(release));
+            if manual {
+                offer_update();
+            } else if !win::tray_balloon(
+                &format!("SideClock {tag} is available"),
+                "Click here to update.",
+            ) {
+                log("update: tray balloon not shown");
+            }
+        }
+        UpdateOutcome::UpToDate { latest, manual } => {
+            log(&format!(
+                "update: no newer version (newest release {latest}, this is {})",
+                buildinfo::VERSION
+            ));
+            if manual {
+                win::message_box(
+                    TITLE,
+                    &format!("SideClock {} is up to date.", buildinfo::VERSION),
+                );
+            }
+        }
+        UpdateOutcome::CheckFailed { error, manual } => {
+            log(&format!("update: check failed: {error}"));
+            if manual {
+                win::message_box(TITLE, &format!("The update check did not work.\n\n{error}"));
+            }
+        }
+        UpdateOutcome::Installed { tag } => {
+            log(&format!("update: {tag} is in place, restarting"));
+            let started = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe)
+                    .arg(crate::UPDATED_ARGUMENT)
+                    .spawn()
+            });
+            match started {
+                Ok(_) => win::quit(),
+                Err(error) => {
+                    log(&format!("update: restart failed: {error}"));
+                    win::message_box(
+                        TITLE,
+                        "The update is installed. Start SideClock again to use it.",
+                    );
+                    win::quit();
+                }
+            }
+        }
+        UpdateOutcome::InstallFailed { error, page } => {
+            log(&format!("update: install failed: {error}"));
+            let question = format!(
+                "The update was not installed.\n\n{error}\n\n\
+                 Open the release page to download it yourself?"
+            );
+            if win::ask_yes_no(TITLE, &question) {
+                win::open_url(&page);
+            }
+        }
+    }
+}
+
+/// Ask the user to install the update that was found (balloon click or menu).
+fn offer_update() {
+    let Some(release) = with_app(|app| app.update_offer.clone()).flatten() else {
+        return;
+    };
+    let question = format!(
+        "SideClock {} is available. You have {}.\n\n\
+         Download and install it now? SideClock restarts after the update. \
+         Your settings stay.\n\nRelease notes: {}",
+        release.tag,
+        buildinfo::VERSION,
+        release.page
+    );
+    if !win::ask_yes_no(TITLE, &question) {
+        log(&format!("update: {} not installed now (user)", release.tag));
+        return;
+    }
+    if UPDATE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        win::message_box(TITLE, "An update check or download is already running.");
+        return;
+    }
+    log(&format!("update: download of {} started", release.tag));
+    std::thread::spawn(move || {
+        let outcome = match install_release(&release) {
+            Ok(()) => UpdateOutcome::Installed { tag: release.tag },
+            Err(error) => UpdateOutcome::InstallFailed {
+                error,
+                page: release.page,
+            },
+        };
+        finish_update_task(outcome);
+    });
+}
+
+/// Download the program file, check its SHA-256, and put it in place.
+fn install_release(release: &update::Release) -> Result<(), String> {
+    let list = win::https_get(&release.checksum_url, 64 * 1024)?;
+    let list = String::from_utf8_lossy(&list);
+    let asset = update::program_asset(buildinfo::ARCH);
+    let expected = update::expected_hash(&list, asset)
+        .ok_or_else(|| format!("{} has no value for {asset}", update::CHECKSUM_FILE))?;
+    let data = win::https_get(&release.program_url, update::MAX_PROGRAM_BYTES)?;
+    if !update::program_ok(&data, &expected) {
+        return Err("the downloaded file does not match its SHA-256 value".into());
+    }
+    let program = std::env::current_exe().map_err(|e| format!("program file not found: {e}"))?;
+    update::replace_file(&program, &data)
+}
+
+/// After an update: delete the old program file (`.exe.old`).
+fn remove_old_program_file() {
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let old = update::old_file(&program);
+    for _ in 0..20 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            log("update: old program file removed");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    log(&format!(
+        "update: old program file not removed: {}",
+        old.display()
+    ));
+}
+
 fn log_health() {
     let uptime = with_app(|app| app.started.elapsed().as_secs()).unwrap_or(0);
     log(&instance::health_line(&win::health(), uptime));
@@ -202,9 +447,11 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 /// Start the program. Returns when the program stops. `restarted`: this
 /// program was started by the self-restart after an internal error.
-pub fn run(restarted: bool) {
+pub fn run(restarted: bool, updated: bool) {
     let log_path = config::data_dir().join("sideclock.log");
-    // After a self-restart the old program can still be ending: wait for it.
+    // After a self-restart or an update the old program can still be
+    // ending: wait for it.
+    let restarted = restarted || updated;
     let wait = if restarted { RESTART_WAIT_MS } else { 0 };
     let previous_ended_without_exit = match win::acquire_instance(wait) {
         Ok(win::InstanceLock::Acquired {
@@ -242,7 +489,10 @@ pub fn run(restarted: bool) {
 
     logging::init(log_path);
     log(&format!("start: {}", buildinfo::summary()));
-    if restarted {
+    if updated {
+        log(&format!("start: updated to version {}", buildinfo::VERSION));
+        remove_old_program_file();
+    } else if restarted {
         log("start: restarted after an internal error");
     } else if previous_ended_without_exit {
         log("start: the previous run ended without Exit");
@@ -301,10 +551,15 @@ pub fn run(restarted: bool) {
             logged_layout: String::new(),
             logged_format_problem: String::new(),
             started: std::time::Instant::now(),
+            update_offer: None,
         });
     });
     log_health();
     win::start_health_timer();
+    // First update check one minute after start, then hourly with the
+    // health line; each runs only when a week has passed (user decision
+    // 2026-12-16).
+    win::schedule_update_check(UPDATE_FIRST_CHECK_MS);
 
     with_app(|app| {
         app.rebuild();
@@ -351,7 +606,13 @@ fn handle_event(event: Event) {
             });
         }
         Event::OpenSettings => open_settings_window("by a second start"),
-        Event::Health => log_health(),
+        Event::Health => {
+            log_health();
+            maybe_check_for_update();
+        }
+        Event::UpdateCheckTime => maybe_check_for_update(),
+        Event::UpdateResult => handle_update_result(),
+        Event::BalloonClick => offer_update(),
         Event::Foreground => {
             with_app(|app| app.place_desktop_clocks("foreground change"));
         }
@@ -385,6 +646,7 @@ fn show_menu() {
             win::quit();
         }
         MENU_SETTINGS => open_settings_window("from menu"),
+        MENU_CHECK_UPDATES => start_update_check(true),
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
                 // The menu changes the default settings (user decision
@@ -913,6 +1175,13 @@ impl App {
             enabled: true,
             separator: false,
         });
+        items.push(MenuItem {
+            id: MENU_CHECK_UPDATES,
+            label: "Check for updates...".into(),
+            checked: false,
+            enabled: true,
+            separator: false,
+        });
         items.push(separator());
         items.push(MenuItem {
             id: MENU_EXIT,
@@ -1054,6 +1323,9 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             "favorite fonts = {}",
             new.favorite_fonts.join(", ")
         ));
+    }
+    if old.check_updates != new.check_updates {
+        parts.push(format!("check for updates weekly = {}", new.check_updates));
     }
     if old.developer_log != new.developer_log {
         parts.push(format!("developer logs = {}", new.developer_log));

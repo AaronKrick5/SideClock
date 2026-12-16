@@ -260,6 +260,10 @@ pub struct Config {
     /// Fonts that the user marked as favorites in the settings window.
     #[serde(default)]
     pub favorite_fonts: Vec<String>,
+    /// Check GitHub for a new version once a week (build M6, user decision
+    /// 2026-12-16). On by default.
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
     /// Detailed log lines for problem analysis (full-screen check, desktop
     /// placement). Off by default (user decision 2026-12-16).
     #[serde(default)]
@@ -342,6 +346,7 @@ impl Default for Config {
         Config {
             version: CURRENT_VERSION,
             favorite_fonts: Vec::new(),
+            check_updates: true,
             developer_log: false,
             defaults: ClockSettings::default(),
             monitors: Vec::new(),

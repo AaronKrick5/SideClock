@@ -93,6 +93,8 @@ pub struct SettingsState {
     sign_in_request: Option<bool>,
     /// The user clicked "Initial setup".
     setup_request: bool,
+    /// The user clicked "Remove SideClock".
+    remove_request: bool,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -100,7 +102,7 @@ pub struct SettingsState {
 
 /// Size of the settings window at start (points, inner size). All tabs fit
 /// without scrolling (test `every_tab_fits_the_default_window_size`).
-pub const WINDOW_SIZE: [f32; 2] = [800.0, 720.0];
+pub const WINDOW_SIZE: [f32; 2] = [800.0, 760.0];
 /// Smallest size of the settings window. Tabs then scroll.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
 /// Space kept free above and below the window when it grows at start.
@@ -168,6 +170,7 @@ impl SettingsState {
             start_at_sign_in: None,
             sign_in_request: None,
             setup_request: false,
+            remove_request: false,
             text_hex: String::new(),
             background_hex: String::new(),
         }
@@ -188,6 +191,11 @@ impl SettingsState {
     /// The new value if the user changed the start at sign-in checkbox.
     pub fn take_sign_in_request(&mut self) -> Option<bool> {
         self.sign_in_request.take()
+    }
+
+    /// True once after the user clicked "Remove SideClock".
+    pub fn take_remove_request(&mut self) -> bool {
+        std::mem::take(&mut self.remove_request)
     }
 
     /// True once after the user clicked "Initial setup".
@@ -703,23 +711,37 @@ impl SettingsState {
 
     fn general_section(&mut self, ui: &mut Ui) {
         ui.heading("General");
-        // FR-28 (build M5). The state is in Windows, not in the settings file.
-        let state = self.start_at_sign_in;
-        let mut on = state == Some(StartAtSignIn::On);
-        let label = if state == Some(StartAtSignIn::OffInTaskManager) {
-            "Start at sign-in (turned off in Task Manager)"
-        } else {
-            "Start at sign-in"
-        };
-        if ui
-            .add_enabled(state.is_some(), egui::Checkbox::new(&mut on, label))
-            .on_hover_text(SIGN_IN_HELP)
-            .changed()
-        {
-            self.sign_in_request = Some(on);
-        }
-        ui.checkbox(&mut self.config.developer_log, "Developer logs")
-            .on_hover_text(DEVELOPER_LOG_HELP);
+        // Options on the left, "Remove SideClock" on the right (build M6).
+        ui.columns(2, |columns| {
+            let ui = &mut columns[0];
+            // FR-28 (build M5). The state is in Windows, not in the settings file.
+            let state = self.start_at_sign_in;
+            let mut on = state == Some(StartAtSignIn::On);
+            let label = if state == Some(StartAtSignIn::OffInTaskManager) {
+                "Start at sign-in (turned off in Task Manager)"
+            } else {
+                "Start at sign-in"
+            };
+            if ui
+                .add_enabled(state.is_some(), egui::Checkbox::new(&mut on, label))
+                .on_hover_text(SIGN_IN_HELP)
+                .changed()
+            {
+                self.sign_in_request = Some(on);
+            }
+            ui.checkbox(&mut self.config.check_updates, "Check for updates weekly")
+                .on_hover_text(UPDATE_HELP);
+            ui.checkbox(&mut self.config.developer_log, "Developer logs")
+                .on_hover_text(DEVELOPER_LOG_HELP);
+            let ui = &mut columns[1];
+            if ui
+                .button("Remove SideClock...")
+                .on_hover_text(REMOVE_HELP)
+                .clicked()
+            {
+                self.remove_request = true;
+            }
+        });
     }
 }
 
@@ -732,6 +754,14 @@ fn format_field_id(kind: &str, target: Target) -> egui::Id {
 /// Hover text of the "Start at sign-in" checkbox.
 const SIGN_IN_HELP: &str = "SideClock starts when you sign in to Windows. You can also turn \
 this off in Task Manager > Startup apps.";
+
+/// Hover text of the "Check for updates weekly" checkbox.
+const UPDATE_HELP: &str = "Once a week SideClock asks GitHub for a newer version. If there \
+is one, a notification appears; nothing is installed without your OK.";
+
+/// Hover text of the "Remove SideClock" button.
+const REMOVE_HELP: &str = "Removes SideClock from this PC: stops the clock, removes the start \
+at sign-in, and deletes all settings and log files. Asks first.";
 
 /// Hover text of the "Developer logs" checkbox.
 const DEVELOPER_LOG_HELP: &str = "Writes many more lines to the log file, to find the cause \
@@ -1274,7 +1304,9 @@ mod tests {
         output.textures_delta.clear();
         let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
         assert!(top("Start at sign-in") > top("General"));
-        assert!(top("Developer logs") > top("Start at sign-in"));
+        assert!(top("Check for updates weekly") > top("Start at sign-in"));
+        assert!(top("Developer logs") > top("Check for updates weekly"));
+        assert!(top("Remove SideClock...") >= top("Start at sign-in") - 4.0);
         assert!(top("Initial setup...") >= top("Monitors") - 4.0);
         assert!(top("General") < top("Monitors"));
         assert!(top("Monitors") < top("About"));
