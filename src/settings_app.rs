@@ -82,6 +82,7 @@ pub fn run() {
                 changed_at: None,
                 file_time: modified,
                 last_file_check: Instant::now(),
+                frames: 0,
             }))
         }),
     );
@@ -183,6 +184,8 @@ struct SettingsApp {
     /// Modification time of the settings file after the last read or save.
     file_time: Option<SystemTime>,
     last_file_check: Instant,
+    /// Number of frames drawn, up to the start size check.
+    frames: u32,
 }
 
 impl SettingsApp {
@@ -228,11 +231,44 @@ impl SettingsApp {
     }
 }
 
+/// Frame in which the window size is checked one time (after the layout of
+/// the first frames).
+const START_SIZE_FRAME: u32 = 3;
+
 impl eframe::App for SettingsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.check_file();
         if self.state.ui(ui) {
             self.changed_at.get_or_insert_with(Instant::now);
+        }
+        // One time at start, after the first layout: with more monitors than
+        // the default size is for, make the window higher (not higher than
+        // the screen).
+        if self.frames < START_SIZE_FRAME {
+            self.frames += 1;
+            if self.frames == START_SIZE_FRAME {
+                let ctx = ui.ctx().clone();
+                let (screen, width) = ctx.input(|i| {
+                    let v = i.viewport();
+                    (
+                        v.monitor_size.map(|s| s.y),
+                        v.inner_rect
+                            .map_or(settings_ui::WINDOW_SIZE[0], |r| r.width()),
+                    )
+                });
+                if let Some(height) =
+                    screen.and_then(|h| settings_ui::start_height(self.state.needed_height(), h))
+                {
+                    log(&format!(
+                        "window made higher for the monitor list: {height:.0}"
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        width, height,
+                    )));
+                }
+            } else {
+                ui.ctx().request_repaint();
+            }
         }
         for url in self.state.take_open_requests() {
             log(&format!("open link: {url}"));

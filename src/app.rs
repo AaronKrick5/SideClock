@@ -189,6 +189,9 @@ fn handle_event(event: Event) {
                 }
             });
         }
+        Event::Foreground => {
+            with_app(|app| app.place_desktop_clocks("foreground change"));
+        }
         Event::Menu => show_menu(),
         Event::Select => ask_selection(),
         Event::SettingsChanged => {
@@ -496,7 +499,12 @@ impl App {
                 }
                 clock.keep_above = None;
                 clock.detected = None;
-                clock.window.place_above_desktop();
+                if let Some(text) = clock.window.place_above_desktop() {
+                    log(&format!(
+                        "desktop only on {}: {text} (check each second)",
+                        monitor.name
+                    ));
+                }
                 continue;
             }
             let settings = self.config.clock_settings(
@@ -583,6 +591,22 @@ impl App {
         // "always on top" full-screen window.
         win::set_keep_front_timer(self.clocks.iter().any(|c| c.keep_above.is_some()));
         changed
+    }
+
+    /// Put each desktop-only clock back in front of the desktop if a window
+    /// change moved it. A line in the log for each move (RELEASE TO-DO:
+    /// decide if this line stays, after the M4e test).
+    fn place_desktop_clocks(&self, trigger: &str) {
+        for clock in self.clocks.iter().filter(|c| c.desktop_only) {
+            if let Some(text) = clock.window.place_above_desktop() {
+                let name = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.runtime_key() == clock.key)
+                    .map_or("?", |m| m.name.as_str());
+                log(&format!("desktop only on {name}: {text} ({trigger})"));
+            }
+        }
     }
 
     /// Write format problems to the log one time (until they change).
