@@ -11,7 +11,7 @@ use crate::config::{self, ClockSettings, Config};
 use crate::icon;
 use crate::logging;
 use crate::monitors;
-use crate::settings_ui::{FormatPreview, MonitorEntry, SettingsState};
+use crate::settings_ui::{self, FormatPreview, MonitorEntry, SettingsState};
 use crate::win;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -56,8 +56,8 @@ pub fn run() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(win::SETTINGS_TITLE)
-            .with_inner_size([600.0, 480.0])
-            .with_min_inner_size([480.0, 360.0])
+            .with_inner_size(settings_ui::WINDOW_SIZE)
+            .with_min_inner_size(settings_ui::MIN_WINDOW_SIZE)
             .with_icon(egui::IconData {
                 rgba: icon::clock_icon_rgba(size),
                 width: size as u32,

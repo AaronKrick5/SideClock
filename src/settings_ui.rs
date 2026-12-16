@@ -43,7 +43,7 @@ pub struct MonitorEntry {
     pub stable: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tab {
     /// Monitors and program options (user decision 2026-12-16: the Monitors
     /// and General tabs are one tab named "System").
@@ -71,12 +71,27 @@ pub struct SettingsState {
     target: Target,
     /// Text in the font search field.
     font_filter: String,
-    /// Font that the list showed last time, to scroll to a new selection.
+    /// Font that the list showed last time. A change from outside the list
+    /// (reset, file change) moves the list to the top.
     font_shown: String,
+    /// Settings that the font list showed last time. None after the
+    /// Appearance tab was closed: the list then opens at the top again.
+    font_list_target: Option<Target>,
+    /// Bottom edge of the tab content in the last frame (points). Used by
+    /// the test that checks the default window size.
+    content_bottom: f32,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
 }
+
+/// Size of the settings window at start (points, inner size). All tabs fit
+/// without scrolling (test `every_tab_fits_the_default_window_size`).
+pub const WINDOW_SIZE: [f32; 2] = [600.0, 640.0];
+/// Smallest size of the settings window. Tabs then scroll.
+pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
+/// Height of the font list in the Appearance tab (points).
+const FONT_LIST_HEIGHT: f32 = 200.0;
 
 /// Tabs in the order of the tab bar. Format is second (user decision
 /// 2026-12-16).
@@ -111,6 +126,8 @@ impl SettingsState {
             target: Target::Defaults,
             font_filter: String::new(),
             font_shown: String::new(),
+            font_list_target: None,
+            content_bottom: 0.0,
             text_hex: String::new(),
             background_hex: String::new(),
         }
@@ -136,24 +153,30 @@ impl SettingsState {
             ui.add_space(4.0);
         });
 
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::System => self.system_tab(ui),
-            Tab::Format => self.clock_settings_tab(ui, Part::Format),
-            Tab::Position => self.clock_settings_tab(ui, Part::Position),
-            Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
+        if self.tab != Tab::Appearance {
+            self.font_list_target = None;
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            // Each tab can scroll if the window is made smaller than
+            // WINDOW_SIZE. At WINDOW_SIZE no tab needs to scroll (test).
+            let output = egui::ScrollArea::vertical()
+                .id_salt(("tab", self.tab))
+                .show(ui, |ui| match self.tab {
+                    Tab::System => self.system_tab(ui),
+                    Tab::Format => self.clock_settings_tab(ui, Part::Format),
+                    Tab::Position => self.clock_settings_tab(ui, Part::Position),
+                    Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
+                });
+            self.content_bottom = output.inner_rect.top() + output.content_size.y;
         });
 
         self.config != before
     }
 
     fn system_tab(&mut self, ui: &mut Ui) {
-        egui::ScrollArea::vertical()
-            .id_salt("system")
-            .show(ui, |ui| {
-                self.monitors_section(ui);
-                ui.add_space(16.0);
-                self.general_section(ui);
-            });
+        self.monitors_section(ui);
+        ui.add_space(16.0);
+        self.general_section(ui);
     }
 
     fn monitors_section(&mut self, ui: &mut Ui) {
@@ -430,60 +453,59 @@ impl SettingsState {
                         .collect();
                     let all: Vec<String> =
                         self.fonts.iter().filter(|n| matches(n)).cloned().collect();
-                    // Scroll to the selected font when it changes from outside
-                    // the list (first view, other monitor, reset).
-                    let scroll = self.font_shown != s.font;
+                    // The list starts at the top, so that Favorites and In use
+                    // show (user decision 2026-12-16): when the tab opens, for
+                    // other settings, and after a change from outside the
+                    // list (reset). The selected font is always in "In use".
+                    let to_top =
+                        self.font_list_target != Some(self.target) || self.font_shown != s.font;
+                    self.font_list_target = Some(self.target);
                     let mut toggled: Option<String> = None;
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        egui::ScrollArea::vertical()
+                        let mut list = egui::ScrollArea::vertical()
                             .id_salt("fonts")
-                            .max_height(200.0)
-                            .min_scrolled_height(200.0)
-                            .show(ui, |ui| {
-                                ui.set_width(270.0);
-                                let sections = [
-                                    ("Favorites", &favorites, false),
-                                    ("In use", &in_use, false),
-                                    ("All fonts", &all, true),
-                                ];
-                                for (title, names, scroll_here) in sections {
-                                    if names.is_empty() {
-                                        continue;
-                                    }
-                                    ui.label(egui::RichText::new(title).strong());
-                                    for name in names {
-                                        ui.horizontal(|ui| {
-                                            let favorite =
-                                                self.config.favorite_fonts.contains(name);
-                                            let star = if favorite { "★" } else { "☆" };
-                                            let hint = if favorite {
-                                                "Remove from favorites"
-                                            } else {
-                                                "Add to favorites"
-                                            };
-                                            if ui
-                                                .add(egui::Button::new(star).frame(false))
-                                                .on_hover_text(hint)
-                                                .clicked()
-                                            {
-                                                toggled = Some(name.clone());
-                                            }
-                                            let response = ui.selectable_value(
-                                                &mut s.font,
-                                                name.clone(),
-                                                name,
-                                            );
-                                            if scroll && scroll_here && *name == s.font {
-                                                response.scroll_to_me(Some(egui::Align::Center));
-                                            }
-                                        });
-                                    }
-                                    ui.add_space(4.0);
+                            .max_height(FONT_LIST_HEIGHT)
+                            .min_scrolled_height(FONT_LIST_HEIGHT);
+                        if to_top {
+                            list = list.vertical_scroll_offset(0.0);
+                        }
+                        list.show(ui, |ui| {
+                            ui.set_width(270.0);
+                            let sections = [
+                                ("Favorites", &favorites),
+                                ("In use", &in_use),
+                                ("All fonts", &all),
+                            ];
+                            for (title, names) in sections {
+                                if names.is_empty() {
+                                    continue;
                                 }
-                                if all.is_empty() {
-                                    ui.weak("No font matches the search.");
+                                ui.label(egui::RichText::new(title).strong());
+                                for name in names {
+                                    ui.horizontal(|ui| {
+                                        let favorite = self.config.favorite_fonts.contains(name);
+                                        let star = if favorite { "★" } else { "☆" };
+                                        let hint = if favorite {
+                                            "Remove from favorites"
+                                        } else {
+                                            "Add to favorites"
+                                        };
+                                        if ui
+                                            .add(egui::Button::new(star).frame(false))
+                                            .on_hover_text(hint)
+                                            .clicked()
+                                        {
+                                            toggled = Some(name.clone());
+                                        }
+                                        ui.selectable_value(&mut s.font, name.clone(), name);
+                                    });
                                 }
-                            });
+                                ui.add_space(4.0);
+                            }
+                            if all.is_empty() {
+                                ui.weak("No font matches the search.");
+                            }
+                        });
                     });
                     if let Some(name) = toggled {
                         toggle_favorite(&mut self.config.favorite_fonts, &name);
@@ -848,6 +870,159 @@ mod tests {
             }
         }
         assert_eq!(state.config.defaults.time_format, "HH:mm");
+    }
+
+    /// Monitors for the size test: three that can show a clock (one with
+    /// own settings) and one without hardware data.
+    fn many_monitors() -> Vec<MonitorEntry> {
+        let mut list = monitors();
+        for (label, instance) in [
+            ("DELL U2723QE (3840 x 2160)", "b"),
+            ("DELL U2723QE (2560 x 1440)", "c"),
+        ] {
+            list.push(MonitorEntry {
+                label: label.into(),
+                model: "del4321".into(),
+                instance: instance.into(),
+                name: "DELL U2723QE".into(),
+                same_model: 2,
+                stable: true,
+            });
+        }
+        list
+    }
+
+    /// Height that the content of the current tab needs, in points, from
+    /// the top of the window. The test screen is high, so nothing scrolls.
+    fn needed_height(ctx: &egui::Context, state: &mut SettingsState) -> f32 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(WINDOW_SIZE[0], 3000.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                state.ui(ui);
+            });
+            output.textures_delta.clear();
+        }
+        // Bottom margin of the central panel.
+        state.content_bottom + 8.0
+    }
+
+    #[test]
+    fn every_tab_fits_the_default_window_size() {
+        let Some(ctx) = context() else {
+            eprintln!("no test font found: test skipped");
+            return;
+        };
+        // The test font on Linux (DejaVu Sans) has lower lines than Segoe UI
+        // (line height 1.164 and 1.330 of the font size). All heights are
+        // made larger by this factor, so that the test also holds for
+        // Segoe UI. With Segoe UI (Windows) the factor is 1.
+        let factor = if cfg!(windows) { 1.0 } else { 1.330 / 1.164 };
+        let mut state = state();
+        state.monitors = many_monitors();
+        // Settings that make each tab as high as it gets: own settings for
+        // one monitor, a custom time format (note under "Show seconds"),
+        // both format warnings, a font that is not installed, favorites.
+        let mut own = state.config.defaults.clone();
+        own.time_format = "bad".into();
+        own.date_format = "bad date".into();
+        own.font = "Missing Font".into();
+        state
+            .config
+            .set_custom("del4321", "b", "DELL U2723QE", 2, Some(own));
+        state.config.defaults.time_format = "bad".into();
+        state.config.defaults.font = "Missing Font".into();
+        state.config.favorite_fonts = vec!["Arial".into(), "Segoe UI Semibold".into()];
+        state.fonts = (0..300).map(|i| format!("Font {i:03}")).collect();
+        state.preview = Box::new(|_| FormatPreview {
+            text: "12:34:56\nWednesday, December 16, 2026".into(),
+            time_problem: Some("time format: 'x' is not a time code".into()),
+            date_problem: Some("date format: 'b' is not a date code".into()),
+        });
+        let mut highest = (0.0, String::new());
+        for (tab, _) in TABS {
+            for target in [Target::Defaults, Target::Monitor(0), Target::Monitor(2)] {
+                state.tab = tab;
+                state.target = target;
+                let height = needed_height(&ctx, &mut state) * factor;
+                eprintln!("{tab:?} {target:?}: {height:.0}");
+                if height > highest.0 {
+                    highest = (height, format!("{tab:?} {target:?}"));
+                }
+            }
+        }
+        assert!(
+            highest.0 <= WINDOW_SIZE[1],
+            "{} needs {:.0} points, window is {}",
+            highest.1,
+            highest.0,
+            WINDOW_SIZE[1]
+        );
+    }
+
+    /// True if a text with these exact words is drawn inside its clip area.
+    fn text_shown(output: &egui::FullOutput, words: &str) -> bool {
+        output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(t) => {
+                t.galley.text() == words
+                    && clipped
+                        .clip_rect
+                        .intersects(t.galley.rect.translate(t.pos.to_vec2()))
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn font_list_starts_at_the_top() {
+        // User decision 2026-12-16: Favorites and In use show at start, also
+        // when the selected font is far down in "All fonts".
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.fonts = (0..300).map(|i| format!("Font {i:03}")).collect();
+        state.config.favorite_fonts = vec!["Font 001".into()];
+        state.config.defaults.font = "Font 250".into();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                WINDOW_SIZE.into(),
+            )),
+            ..Default::default()
+        };
+        let show = |state: &mut SettingsState| {
+            let mut last = None;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    state.ui(ui);
+                });
+                output.textures_delta.clear();
+                last = Some(output);
+            }
+            last.unwrap()
+        };
+        state.tab = Tab::Appearance;
+        let output = show(&mut state);
+        assert!(text_shown(&output, "Favorites"), "first view");
+        // Other tab and back: the list is at the top again.
+        state.tab = Tab::Format;
+        show(&mut state);
+        state.tab = Tab::Appearance;
+        let output = show(&mut state);
+        assert!(text_shown(&output, "Favorites"), "after a tab change");
+        // Reset from outside the list (for example the clock menu).
+        state.config.defaults.font = "Font 280".into();
+        let output = show(&mut state);
+        assert!(
+            text_shown(&output, "Favorites"),
+            "after a change from outside"
+        );
     }
 
     #[test]

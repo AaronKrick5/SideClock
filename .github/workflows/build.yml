@@ -57,6 +57,11 @@ jobs:
           rustup target add ${{ matrix.target }}
       - name: Lint
         run: cargo clippy --locked --target ${{ matrix.target }} -- -D warnings
+      - name: Tests with Windows fonts (Segoe UI)
+        # The window size test then measures with the real font. ARM64 test
+        # programs cannot run on the x64 runner.
+        if: matrix.name == 'x64'
+        run: cargo test --locked --target ${{ matrix.target }}
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Upload program
