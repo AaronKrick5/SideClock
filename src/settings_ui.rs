@@ -100,7 +100,7 @@ pub struct SettingsState {
 
 /// Size of the settings window at start (points, inner size). All tabs fit
 /// without scrolling (test `every_tab_fits_the_default_window_size`).
-pub const WINDOW_SIZE: [f32; 2] = [800.0, 680.0];
+pub const WINDOW_SIZE: [f32; 2] = [800.0, 720.0];
 /// Smallest size of the settings window. Tabs then scroll.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
 /// Space kept free above and below the window when it grows at start.
@@ -254,6 +254,7 @@ impl SettingsState {
     fn about_section(&mut self, ui: &mut Ui) {
         ui.heading("About");
         ui.label(crate::buildinfo::summary());
+        ui.label(ABOUT_TEXT);
         // Each link on its own line (user decision 2026-12-16).
         for (text, url) in ABOUT_LINKS {
             if ui.link(text).on_hover_text(url).clicked() {
@@ -749,6 +750,10 @@ of the desktop icons.";
 const HIDE_HELP: &str = "On: the clock hides while a full-screen program (for example a \
 video or a game) is on this monitor. Off: the clock stays in front of it. Only for clocks \
 that are always on top.";
+
+/// Text in the About section (user text, 2026-12-16).
+const ABOUT_TEXT: &str = "SideClock is free and open source. If you find this program \
+valuable, donations are appreciated and accepted on my GitHub page.";
 
 /// Links in the About section (text, address).
 const ABOUT_LINKS: [(&str, &str); 3] = [
