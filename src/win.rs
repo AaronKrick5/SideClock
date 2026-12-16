@@ -33,9 +33,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT, TextOutW,
+    EnumFontFamiliesExW, FW_NORMAL, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC,
+    HGDIOBJ, HMONITOR, LOGFONTW, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -158,6 +158,51 @@ pub fn notify_existing_instance() -> bool {
         }
         _ => false,
     }
+}
+
+/// Names of the installed fonts, sorted, without the vertical fonts
+/// (names that start with `@`).
+pub fn font_names() -> Vec<String> {
+    unsafe extern "system" fn add_font(
+        font: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _kind: u32,
+        list: LPARAM,
+    ) -> i32 {
+        // SAFETY: Windows gives a valid LOGFONTW for each font. `list` is the
+        // pointer to the vector below, which lives until EnumFontFamiliesExW returns.
+        let (font, list) = unsafe { (&*font, &mut *(list.0 as *mut Vec<String>)) };
+        let len = font.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32);
+        let name = String::from_utf16_lossy(&font.lfFaceName[..len]);
+        if !name.is_empty() && !name.starts_with('@') {
+            list.push(name);
+        }
+        1
+    }
+
+    let mut list: Vec<String> = Vec::new();
+    let filter = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    // SAFETY: the screen drawing context is released below. The callback only
+    // uses `list` while this function runs.
+    unsafe {
+        let dc = GetDC(None);
+        if !dc.0.is_null() {
+            EnumFontFamiliesExW(
+                dc,
+                &filter,
+                Some(add_font),
+                LPARAM(&mut list as *mut Vec<String> as isize),
+                0,
+            );
+            ReleaseDC(None, dc);
+        }
+    }
+    list.sort_by_key(|n| n.to_lowercase());
+    list.dedup();
+    list
 }
 
 /// Tell the running clock program that the settings file changed.
@@ -1094,13 +1139,9 @@ pub fn display_targets() -> Vec<DisplayTarget> {
 // Clock windows
 // ---------------------------------------------------------------------------
 
-/// Font size of the clock text in points.
-const FONT_POINTS: i32 = 12;
 /// Space between the text and the edge of the clock window, in units of 1/96 inch.
 const PADDING_X: i32 = 10;
 const PADDING_Y: i32 = 4;
-/// Opacity of the dark background behind the text (0 to 255).
-const BACKGROUND_ALPHA: u8 = 170;
 
 /// A point that is always inside the clock window of the given monitor.
 /// Used to find the window that is below the clock.
@@ -1198,15 +1239,29 @@ impl ClockWindow {
     ) -> Result<Rect, String> {
         let hwnd = hwnd_from(self.hwnd);
         // One line of text for each line of the clock (time, then date).
-        let lines: Vec<Vec<u16>> = text
+        // Each line is split into digits and other text, so that each digit
+        // can get a cell of the same width.
+        let lines: Vec<Vec<(geometry::Piece, Vec<u16>)>> = text
             .lines()
-            .map(|line| line.encode_utf16().collect::<Vec<u16>>())
             .filter(|line| !line.is_empty())
+            .map(|line| {
+                geometry::split_digits(line)
+                    .into_iter()
+                    .map(|piece| {
+                        let wide = match &piece {
+                            geometry::Piece::Digit(c) => c.to_string().encode_utf16().collect(),
+                            geometry::Piece::Text(t) => t.encode_utf16().collect(),
+                        };
+                        (piece, wide)
+                    })
+                    .collect()
+            })
             .collect();
         if lines.is_empty() {
             return Err("empty text".into());
         }
-        let font_height = -geometry::points_to_pixels(FONT_POINTS, dpi);
+        let font_height = -geometry::points_to_pixels(settings.font_size, dpi);
+        let face = HSTRING::from(settings.font.as_str());
         let pad_x = geometry::scale(PADDING_X, dpi);
         let pad_y = geometry::scale(PADDING_Y, dpi);
         let offset_x = geometry::scale(settings.offset_x, dpi);
@@ -1224,7 +1279,8 @@ impl ClockWindow {
                 0,
                 0,
                 0,
-                FW_SEMIBOLD.0 as i32,
+                // The weight is part of the font name (for example "Segoe UI Semibold").
+                FW_NORMAL.0 as i32,
                 0,
                 0,
                 0,
@@ -1235,18 +1291,33 @@ impl ClockWindow {
                 // correct on a transparent window.
                 ANTIALIASED_QUALITY,
                 0,
-                w!("Segoe UI"),
+                &face,
             );
             let old_font = SelectObject(dc, HGDIOBJ::from(font));
 
-            let sizes: Vec<(i32, i32)> = lines
-                .iter()
-                .map(|line| {
-                    let mut size = SIZE::default();
-                    let _ = GetTextExtentPoint32W(dc, line, &mut size);
-                    (size.cx, size.cy)
-                })
-                .collect();
+            let measure = |wide: &[u16]| {
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, wide, &mut size);
+                (size.cx, size.cy)
+            };
+            // Width of the widest digit of this font: the cell of each digit.
+            let digit_cell = ('0'..='9')
+                .map(|c| measure(&c.to_string().encode_utf16().collect::<Vec<u16>>()).0)
+                .max()
+                .unwrap_or(0);
+            // For each line: (width, height) and the x position of each piece.
+            let mut sizes: Vec<(i32, i32)> = Vec::with_capacity(lines.len());
+            let mut piece_x: Vec<Vec<i32>> = Vec::with_capacity(lines.len());
+            for line in &lines {
+                let measured: Vec<(i32, i32)> =
+                    line.iter().map(|(_, wide)| measure(wide)).collect();
+                let pieces: Vec<geometry::Piece> = line.iter().map(|(p, _)| p.clone()).collect();
+                let widths: Vec<i32> = measured.iter().map(|m| m.0).collect();
+                let (line_width, xs) = geometry::piece_layout(&pieces, &widths, digit_cell);
+                let line_height = measured.iter().map(|m| m.1).max().unwrap_or(0);
+                sizes.push((line_width, line_height));
+                piece_x.push(xs);
+            }
             let (width, height, positions) =
                 geometry::layout_lines(&sizes, pad_x, pad_y, settings.text_align);
 
@@ -1273,8 +1344,12 @@ impl ClockWindow {
                     // White text on the black (all zero) bitmap.
                     SetBkMode(dc, TRANSPARENT);
                     SetTextColor(dc, COLORREF(0x00FF_FFFF));
-                    for (line, &(line_x, line_y)) in lines.iter().zip(&positions) {
-                        let _ = TextOutW(dc, line_x, line_y, line);
+                    for ((line, xs), &(line_x, line_y)) in
+                        lines.iter().zip(&piece_x).zip(&positions)
+                    {
+                        for ((_, wide), x) in line.iter().zip(xs) {
+                            let _ = TextOutW(dc, line_x + x, line_y, wide);
+                        }
                     }
                     let _ = GdiFlush();
 
@@ -1282,7 +1357,14 @@ impl ClockWindow {
                         bits as *mut u32,
                         (width as usize) * (height as usize),
                     );
-                    render::compose_white_text(pixels, BACKGROUND_ALPHA);
+                    let text = settings.text_color;
+                    let background = settings.background_color;
+                    render::compose_text(
+                        pixels,
+                        (text.0, text.1, text.2),
+                        (background.0, background.1, background.2),
+                        settings.background_alpha(),
+                    );
 
                     let (x, y) = geometry::place(
                         monitor,
