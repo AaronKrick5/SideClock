@@ -2,7 +2,7 @@
 
 The release workflow uses the section of a version as its release notes.
 
-## [1.0.0]
+## [1.0.0] - 2026-12-16
 
 First public release.
 
