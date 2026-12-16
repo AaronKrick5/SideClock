@@ -76,8 +76,11 @@ pub fn run() {
             // that the sizes are in real pixels (per-monitor scaling is on).
             let monitors = monitor_entries();
             let modified = modified_time(&path);
+            let mut state =
+                SettingsState::new(config, monitors, win::font_names(), Box::new(preview));
+            state.set_start_at_sign_in(win::start_at_sign_in());
             Ok(Box::new(SettingsApp {
-                state: SettingsState::new(config, monitors, win::font_names(), Box::new(preview)),
+                state,
                 path,
                 changed_at: None,
                 file_time: modified,
@@ -269,6 +272,13 @@ impl eframe::App for SettingsApp {
             } else {
                 ui.ctx().request_repaint();
             }
+        }
+        if let Some(on) = self.state.take_sign_in_request() {
+            match win::set_start_at_sign_in(on) {
+                Ok(()) => log(&format!("start at sign-in set to {on}")),
+                Err(error) => log(&format!("start at sign-in: {error}")),
+            }
+            self.state.set_start_at_sign_in(win::start_at_sign_in());
         }
         for url in self.state.take_open_requests() {
             log(&format!("open link: {url}"));

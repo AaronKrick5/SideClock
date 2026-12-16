@@ -13,6 +13,7 @@ use crate::config::{
     BackgroundStyle, ClockSettings, Config, HorizontalPosition, MAX_FONT_SIZE, MAX_OFFSET,
     MIN_FONT_SIZE, OUTLINE_WIDTH, Rgb, TextAlign, VerticalEdge,
 };
+use crate::instance::StartAtSignIn;
 use egui::Ui;
 
 /// Clock text for the current time with the given settings, made by Windows.
@@ -85,6 +86,11 @@ pub struct SettingsState {
     /// Web addresses that the user clicked (About section). The window
     /// program opens them in the browser.
     open_requests: Vec<String>,
+    /// State of the start at sign-in, read by the window program from
+    /// Windows. None: not known (the checkbox is greyed).
+    start_at_sign_in: Option<StartAtSignIn>,
+    /// The user changed the start at sign-in checkbox: the new value.
+    sign_in_request: Option<bool>,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -157,6 +163,8 @@ impl SettingsState {
             content_bottom: 0.0,
             content_right: 0.0,
             open_requests: Vec::new(),
+            start_at_sign_in: None,
+            sign_in_request: None,
             text_hex: String::new(),
             background_hex: String::new(),
         }
@@ -167,6 +175,16 @@ impl SettingsState {
     pub fn needed_height(&self) -> f32 {
         // Bottom margin of the central panel.
         self.content_bottom + 8.0
+    }
+
+    /// Show the current state of the start at sign-in.
+    pub fn set_start_at_sign_in(&mut self, state: StartAtSignIn) {
+        self.start_at_sign_in = Some(state);
+    }
+
+    /// The new value if the user changed the start at sign-in checkbox.
+    pub fn take_sign_in_request(&mut self) -> Option<bool> {
+        self.sign_in_request.take()
     }
 
     /// Web addresses that the user clicked since the last call.
@@ -666,7 +684,21 @@ impl SettingsState {
 
     fn general_section(&mut self, ui: &mut Ui) {
         ui.heading("General");
-        ui.label("Start at sign-in comes in build M5.");
+        // FR-28 (build M5). The state is in Windows, not in the settings file.
+        let state = self.start_at_sign_in;
+        let mut on = state == Some(StartAtSignIn::On);
+        let label = if state == Some(StartAtSignIn::OffInTaskManager) {
+            "Start at sign-in (turned off in Task Manager)"
+        } else {
+            "Start at sign-in"
+        };
+        if ui
+            .add_enabled(state.is_some(), egui::Checkbox::new(&mut on, label))
+            .on_hover_text(SIGN_IN_HELP)
+            .changed()
+        {
+            self.sign_in_request = Some(on);
+        }
     }
 }
 
@@ -675,6 +707,10 @@ impl SettingsState {
 fn format_field_id(kind: &str, target: Target) -> egui::Id {
     egui::Id::unique(("format field", kind, target))
 }
+
+/// Hover text of the "Start at sign-in" checkbox.
+const SIGN_IN_HELP: &str = "SideClock starts when you sign in to Windows. You can also turn \
+this off in Task Manager > Startup apps.";
 
 /// Hover text of the "Always on top" checkbox.
 const ON_TOP_HELP: &str = "On: the clock is in front of all windows (below the taskbar). \
@@ -1204,6 +1240,7 @@ mod tests {
         });
         output.textures_delta.clear();
         let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
+        assert!(top("Start at sign-in") > top("General"));
         assert!(top("General") < top("Monitors"));
         assert!(top("Monitors") < top("About"));
         assert!(top("Always on top") > top("Monitors"));
@@ -1240,6 +1277,22 @@ mod tests {
         // Small screen (for example 1080p at 150 %): lower than the default.
         assert_eq!(start_height(600.0, 700.0), Some(620.0));
         assert_eq!(start_height(600.0, 100.0), Some(MIN_WINDOW_SIZE[1]));
+    }
+
+    #[test]
+    fn sign_in_checkbox_shows_task_manager_state() {
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.tab = Tab::System;
+        state.set_start_at_sign_in(StartAtSignIn::OffInTaskManager);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        assert!(text_top(&output, "Start at sign-in (turned off in Task Manager)").is_some());
+        assert_eq!(state.take_sign_in_request(), None);
     }
 
     #[test]

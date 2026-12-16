@@ -4,6 +4,7 @@
 use crate::buildinfo;
 use crate::config::{self, ClockSettings, Config, Loaded};
 use crate::fullscreen;
+use crate::instance::{self, Running, StartAtSignIn};
 use crate::logging;
 use crate::monitors::{self, Monitor};
 use crate::timefmt::{self, PatternKind};
@@ -66,6 +67,11 @@ struct App {
     /// Last custom format problem written to the log, so that the same
     /// problem is written only one time.
     logged_format_problem: String,
+    /// First start: ask about the start at sign-in after the monitor
+    /// selection (user decision 2026-12-16).
+    ask_start_at_sign_in: bool,
+    /// Start time of this program, for the health line.
+    started: std::time::Instant,
 }
 
 thread_local! {
@@ -74,6 +80,104 @@ thread_local! {
 
 fn log(text: &str) {
     logging::log(&win::timestamp(), text);
+}
+
+/// Wait for the old program after a self-restart, and for the other program
+/// after "close it and start this one".
+const RESTART_WAIT_MS: u32 = 10_000;
+
+/// Name of the file with the times of the last self-restarts.
+const RESTART_FILE: &str = "restarts.txt";
+
+/// The clock program already runs (second start). Same version and file:
+/// it opens its settings window (user decision 2026-12-16). Different
+/// version or file: ask to close it and start this one. Returns true if
+/// this start must go on (the other program ended).
+fn second_start() -> bool {
+    let this_exe = win::exe_text();
+    let Some(title) = win::wait_running_controller_title(5000) else {
+        log("second start: a SideClock is starting; this start stops");
+        return false;
+    };
+    match instance::compare(&title, buildinfo::VERSION, &this_exe) {
+        Running::Same => {
+            log("second start: settings window opened in the running SideClock");
+            win::open_settings_in_running();
+            false
+        }
+        Running::Different { version, exe } => {
+            let question = format!(
+                "Another SideClock is running:\n\nVersion {version}\n{exe}\n\n\
+                 Close it and start this one?\n\nVersion {}\n{this_exe}",
+                buildinfo::VERSION
+            );
+            if !win::ask_yes_no(TITLE, &question) {
+                log(&format!(
+                    "second start: other SideClock runs (version {version}), user kept it"
+                ));
+                return false;
+            }
+            log(&format!(
+                "second start: closing the other SideClock (version {version}, {exe})"
+            ));
+            win::close_running(RESTART_WAIT_MS)
+        }
+    }
+}
+
+/// After an internal error (panic): write it to the log, then start the
+/// program again, at most `instance::MAX_RESTARTS` times in ten minutes
+/// (user decision 2026-12-16). The lock is released when this program ends;
+/// the new program waits for that.
+fn set_panic_handler() {
+    std::panic::set_hook(Box::new(|info| {
+        log(&format!("internal error: {info}"));
+        let path = config::data_dir().join(RESTART_FILE);
+        let history = std::fs::read_to_string(&path)
+            .map(|t| instance::parse_restarts(&t))
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match instance::restart_allowed(&history, now) {
+            Some(times) => {
+                let _ = std::fs::write(&path, instance::format_restarts(&times));
+                let started = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .arg(crate::RESTARTED_ARGUMENT)
+                        .spawn()
+                });
+                match started {
+                    Ok(_) => log(&format!(
+                        "restart: new SideClock started ({} of {} in 10 minutes)",
+                        times.len(),
+                        instance::MAX_RESTARTS
+                    )),
+                    Err(error) => log(&format!("restart failed: {error}")),
+                }
+            }
+            None => log(&format!(
+                "restart: not done, {} restarts in 10 minutes",
+                instance::MAX_RESTARTS
+            )),
+        }
+    }));
+}
+
+fn log_health() {
+    let uptime = with_app(|app| app.started.elapsed().as_secs()).unwrap_or(0);
+    log(&instance::health_line(&win::health(), uptime));
+}
+
+fn open_settings_window(reason: &str) {
+    log(&format!("settings window opened {reason}"));
+    if let Err(error) = win::open_settings(crate::SETTINGS_ARGUMENT) {
+        log(&format!("settings window: {error}"));
+        win::message_box(
+            TITLE,
+            &format!("SideClock cannot open the settings.\n\n{error}"),
+        );
+    }
 }
 
 /// Run a function with the application state.
@@ -96,15 +200,54 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     }
 }
 
-/// Start the program. Returns when the program stops.
-pub fn run() {
-    if win::notify_existing_instance() {
-        // The program already runs. It now asks for the monitor selection.
+/// Start the program. Returns when the program stops. `restarted`: this
+/// program was started by the self-restart after an internal error.
+pub fn run(restarted: bool) {
+    let log_path = config::data_dir().join("sideclock.log");
+    // After a self-restart the old program can still be ending: wait for it.
+    let wait = if restarted { RESTART_WAIT_MS } else { 0 };
+    let previous_ended_without_exit = match win::acquire_instance(wait) {
+        Ok(win::InstanceLock::Acquired {
+            previous_ended_without_exit,
+        }) => previous_ended_without_exit,
+        Ok(win::InstanceLock::Busy) => {
+            // The running clock program owns the log size check.
+            logging::init_shared(log_path);
+            if !second_start() {
+                return;
+            }
+            // The other program ended. Take its place.
+            match win::acquire_instance(RESTART_WAIT_MS) {
+                Ok(win::InstanceLock::Acquired { .. }) => false,
+                _ => {
+                    log("start: the other SideClock did not end; this start stops");
+                    win::message_box(TITLE, "The other SideClock did not end. Try again.");
+                    return;
+                }
+            }
+        }
+        Err(error) => {
+            // No lock: start anyway. The controller window check below still
+            // finds a running program.
+            logging::init_shared(log_path.clone());
+            log(&format!("start: {error}"));
+            false
+        }
+    };
+
+    logging::init(log_path);
+    log(&format!("start: {}", buildinfo::summary()));
+    if restarted {
+        log("start: restarted after an internal error");
+    } else if previous_ended_without_exit {
+        log("start: the previous run ended without Exit");
+    }
+    set_panic_handler();
+
+    // A build before M5 does not use the lock: check for its window too.
+    if win::running_controller_title().is_some() && !second_start() {
         return;
     }
-
-    logging::init(config::data_dir().join("sideclock.log"));
-    log(&format!("start: {}", buildinfo::summary()));
 
     if let Err(error) = win::init(handle_event) {
         log(&format!("start failed: {error}"));
@@ -115,6 +258,17 @@ pub fn run() {
     if !win::tray_add(TITLE) {
         // Windows Explorer adds the icon later when it sends its start notification.
         log("tray icon not added at start");
+    }
+
+    match win::start_at_sign_in() {
+        StartAtSignIn::Off => log("start at sign-in: off"),
+        StartAtSignIn::On => log("start at sign-in: on"),
+        StartAtSignIn::OffInTaskManager => log("start at sign-in: turned off in Task Manager"),
+    }
+    if let Some(old) = win::update_start_at_sign_in_path() {
+        log(&format!(
+            "start at sign-in: program file changed, entry updated (was {old})"
+        ));
     }
 
     let config_path = config::settings_path();
@@ -142,8 +296,12 @@ pub fn run() {
             logged_layout: String::new(),
             detailed_log: DETAILED_LOG_AT_START,
             logged_format_problem: String::new(),
+            ask_start_at_sign_in: first_start,
+            started: std::time::Instant::now(),
         });
     });
+    log_health();
+    win::start_health_timer();
 
     with_app(|app| {
         app.rebuild();
@@ -189,6 +347,8 @@ fn handle_event(event: Event) {
                 }
             });
         }
+        Event::OpenSettings => open_settings_window("by a second start"),
+        Event::Health => log_health(),
         Event::Foreground => {
             with_app(|app| app.place_desktop_clocks("foreground change"));
         }
@@ -222,16 +382,7 @@ fn show_menu() {
             win::quit();
         }
         MENU_SELECT => ask_selection(),
-        MENU_SETTINGS => {
-            log("settings window opened from menu");
-            if let Err(error) = win::open_settings(crate::SETTINGS_ARGUMENT) {
-                log(&format!("settings window: {error}"));
-                win::message_box(
-                    TITLE,
-                    &format!("SideClock cannot open the settings.\n\n{error}"),
-                );
-            }
-        }
+        MENU_SETTINGS => open_settings_window("from menu"),
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
                 // The menu changes the default settings (user decision
@@ -309,6 +460,20 @@ fn ask_selection() {
              SideClock continues to run. To select a monitor, use the SideClock \
              icon in the notification area of the taskbar.",
         );
+    }
+
+    // First start: ask about the start at sign-in (user decision 2026-12-16).
+    let ask = with_app(|app| std::mem::take(&mut app.ask_start_at_sign_in)).unwrap_or(false);
+    if ask {
+        let yes = win::ask_yes_no(
+            TITLE,
+            "Start SideClock automatically when you sign in to Windows?\n\n\
+             You can change this later in Settings > System > General.",
+        );
+        match win::set_start_at_sign_in(yes) {
+            Ok(()) => log(&format!("start at sign-in: set to {yes} at first start")),
+            Err(error) => log(&format!("start at sign-in: {error}")),
+        }
     }
 }
 
