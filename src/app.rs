@@ -35,6 +35,9 @@ const DETAILED_LOG_AT_START: bool = true;
 struct Clock {
     /// Runtime key of the monitor of this window.
     key: String,
+    /// Desktop-only clock (FR-11a): behind all windows. A change of this
+    /// choice makes a new window.
+    desktop_only: bool,
     window: ClockWindow,
     /// True while a full-screen application is below the clock.
     hidden_for_fullscreen: bool,
@@ -355,6 +358,15 @@ impl App {
         }
     }
 
+    /// True if the clock on this monitor is a desktop-only clock.
+    fn is_desktop_only(&self, monitor: &Monitor) -> bool {
+        self.config.is_desktop_only(
+            &monitor.model,
+            &monitor.instance,
+            monitors::count_model(&self.monitors, &monitor.model),
+        )
+    }
+
     /// True if this connected monitor must show a clock.
     fn is_selected(&self, monitor: &Monitor) -> bool {
         monitor.stable
@@ -403,11 +415,12 @@ impl App {
     fn rebuild(&mut self) {
         self.refresh_monitors();
 
-        let wanted: Vec<String> = self
+        // Monitor key and desktop-only choice of each clock that must exist.
+        let wanted: Vec<(String, bool)> = self
             .monitors
             .iter()
             .filter(|m| self.is_selected(m))
-            .map(|m| m.runtime_key())
+            .map(|m| (m.runtime_key(), self.is_desktop_only(m)))
             .collect();
 
         // Directly after a monitor is connected, Windows sometimes has no
@@ -425,16 +438,19 @@ impl App {
             self.retries = 0;
         }
 
-        // Remove windows of monitors that are gone or not selected.
-        // Dropping a window destroys it.
-        self.clocks.retain(|clock| wanted.contains(&clock.key));
+        // Remove windows of monitors that are gone or not selected, and
+        // windows whose desktop-only choice changed. Dropping a window
+        // destroys it.
+        self.clocks
+            .retain(|clock| wanted.contains(&(clock.key.clone(), clock.desktop_only)));
 
         // Add windows for newly wanted monitors.
-        for key in &wanted {
+        for (key, desktop_only) in &wanted {
             if !self.clocks.iter().any(|clock| clock.key == *key) {
-                match ClockWindow::create() {
+                match ClockWindow::create(*desktop_only) {
                     Ok(window) => self.clocks.push(Clock {
                         key: key.clone(),
+                        desktop_only: *desktop_only,
                         window,
                         hidden_for_fullscreen: false,
                         last_report: String::new(),
@@ -470,6 +486,19 @@ impl App {
             let Some(monitor) = self.monitors.iter().find(|m| m.runtime_key() == clock.key) else {
                 continue;
             };
+            if clock.desktop_only {
+                // All windows cover a desktop-only clock, full-screen windows
+                // too. No hide is necessary. Put it in front of the desktop
+                // again (after "Show desktop" or a click on the desktop).
+                if clock.hidden_for_fullscreen {
+                    clock.hidden_for_fullscreen = false;
+                    changed = true;
+                }
+                clock.keep_above = None;
+                clock.detected = None;
+                clock.window.place_above_desktop();
+                continue;
+            }
             let settings = self.config.clock_settings(
                 &monitor.model,
                 &monitor.instance,
@@ -807,6 +836,9 @@ fn describe_config(c: &Config) -> String {
         describe_settings(&c.defaults)
     )];
     for m in &c.monitors {
+        if m.desktop_only {
+            parts.push(format!("{} desktop only", m.name));
+        }
         if let Some(own) = &m.custom {
             parts.push(format!(
                 "{} own settings = {}",
@@ -837,6 +869,9 @@ fn describe_changes(old: &Config, new: &Config) -> String {
             .find(|o| o.model == m.model && o.instance == m.instance);
         if before.map(|b| b.enabled) != Some(m.enabled) {
             parts.push(format!("show clock on {} = {}", m.name, m.enabled));
+        }
+        if before.map_or(m.desktop_only, |b| b.desktop_only != m.desktop_only) {
+            parts.push(format!("desktop only on {} = {}", m.name, m.desktop_only));
         }
         if before.map(|b| &b.custom) != Some(&m.custom) {
             match &m.custom {

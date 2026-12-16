@@ -234,6 +234,10 @@ impl eframe::App for SettingsApp {
         if self.state.ui(ui) {
             self.changed_at.get_or_insert_with(Instant::now);
         }
+        for url in self.state.take_open_requests() {
+            log(&format!("open link: {url}"));
+            win::open_url(&url);
+        }
         match self.changed_at {
             Some(at) if at.elapsed() >= SAVE_DELAY => self.save(),
             Some(at) => ui

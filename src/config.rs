@@ -57,7 +57,8 @@ pub enum TextAlign {
 pub const MAX_OFFSET: i32 = 2000;
 /// Allowed text size in points.
 pub const MIN_FONT_SIZE: i32 = 8;
-pub const MAX_FONT_SIZE: i32 = 32;
+/// Largest text size in points (user decision 2026-12-16, was 32).
+pub const MAX_FONT_SIZE: i32 = 200;
 /// Default font: the clock look of builds M1 to M4a, close to the taskbar text.
 pub const DEFAULT_FONT: &str = "Segoe UI Semibold";
 /// Longest font name that Windows accepts (31 characters).
@@ -199,6 +200,14 @@ pub struct MonitorSetting {
     /// Own settings of this monitor. None: the monitor uses the default settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom: Option<ClockSettings>,
+    /// True if the clock is behind all windows and shows only where the
+    /// desktop is visible (FR-11a, user decision 2026-12-16: per monitor).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub desktop_only: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +318,7 @@ impl From<ConfigV1> for Config {
                         enabled: setting.enabled,
                         name: setting.name,
                         custom: None,
+                        desktop_only: false,
                     });
                 }
             }
@@ -393,8 +403,9 @@ impl Config {
             instance: instance.to_string(),
             enabled,
             name: name.to_string(),
-            // The own settings of the monitor stay.
+            // The own settings and the desktop-only choice of the monitor stay.
             custom: found.and_then(|i| self.monitors[i].custom.clone()),
+            desktop_only: found.is_some_and(|i| self.monitors[i].desktop_only),
         };
         match found {
             Some(i) => {
@@ -404,6 +415,50 @@ impl Config {
             }
             None => {
                 self.monitors.push(new);
+                true
+            }
+        }
+    }
+
+    /// True if the clock on this monitor is a desktop-only clock.
+    pub fn is_desktop_only(
+        &self,
+        model: &str,
+        instance: &str,
+        connected_same_model: usize,
+    ) -> bool {
+        self.find(model, instance, connected_same_model)
+            .is_some_and(|i| self.monitors[i].desktop_only)
+    }
+
+    /// Set the desktop-only choice for one monitor. A monitor that is not in
+    /// the file is added with no clock. Returns true if the settings changed.
+    pub fn set_desktop_only(
+        &mut self,
+        model: &str,
+        instance: &str,
+        name: &str,
+        connected_same_model: usize,
+        desktop_only: bool,
+    ) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        match self.find(model, instance, connected_same_model) {
+            Some(i) => {
+                let changed = self.monitors[i].desktop_only != desktop_only;
+                self.monitors[i].desktop_only = desktop_only;
+                changed
+            }
+            None => {
+                self.monitors.push(MonitorSetting {
+                    model: model.to_string(),
+                    instance: instance.to_string(),
+                    enabled: false,
+                    name: name.to_string(),
+                    custom: None,
+                    desktop_only,
+                });
                 true
             }
         }
@@ -460,6 +515,7 @@ impl Config {
                     enabled: false,
                     name: name.to_string(),
                     custom,
+                    desktop_only: false,
                 });
                 true
             }
@@ -703,7 +759,7 @@ mod tests {
         assert_eq!(c.defaults.text_color, Rgb::WHITE);
         let bad = ClockSettings {
             font: "  ".into(),
-            font_size: 99,
+            font_size: 999,
             background_opacity: 250,
             ..d.clone()
         };
@@ -862,5 +918,42 @@ mod tests {
         // Product name SideClock (user decision 2026-12-16). The old
         // WindowsClock folder is not read (start fresh).
         assert_eq!(data_dir().file_name().unwrap(), "SideClock");
+    }
+
+    #[test]
+    fn desktop_only_is_per_monitor_and_kept() {
+        let mut c = Config::default();
+        c.set_enabled("gsm7727", "a", "LG", 1, true);
+        c.set_enabled("dela246", "b", "Dell", 1, true);
+        assert!(!c.is_desktop_only("gsm7727", "a", 1));
+        assert!(c.set_desktop_only("gsm7727", "a", "LG", 1, true));
+        assert!(!c.set_desktop_only("gsm7727", "a", "LG", 1, true));
+        assert!(c.is_desktop_only("gsm7727", "a", 1));
+        assert!(!c.is_desktop_only("dela246", "b", 1));
+        // A change of the clock selection keeps the choice.
+        c.set_enabled("gsm7727", "a", "LG", 1, false);
+        c.set_enabled("gsm7727", "a", "LG", 1, true);
+        assert!(c.is_desktop_only("gsm7727", "a", 1));
+        // Saved and read again. Off is not written to the file.
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(text.matches("desktop_only").count(), 1);
+        let back = Config::parse(&text).unwrap();
+        assert!(back.is_desktop_only("gsm7727", "a", 1));
+        assert!(!back.is_desktop_only("dela246", "b", 1));
+    }
+
+    #[test]
+    fn text_size_limit_is_200() {
+        let size = |font_size| {
+            ClockSettings {
+                font_size,
+                ..ClockSettings::default()
+            }
+            .limited()
+            .font_size
+        };
+        assert_eq!(size(500), 200);
+        assert_eq!(size(150), 150);
+        assert_eq!(size(2), 8);
     }
 }

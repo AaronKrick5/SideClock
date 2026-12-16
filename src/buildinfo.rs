@@ -7,7 +7,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ARCH: &str = std::env::consts::ARCH;
 
 /// Name of the development build.
-pub const BUILD_NAME: &str = "M4d";
+pub const BUILD_NAME: &str = "M4e";
+
+/// Project page on GitHub (from Cargo.toml).
+pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Page to report a problem.
+pub const ISSUES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
+
+/// GitHub Sponsors page of the author (user decision 2026-12-16).
+pub const SPONSOR_URL: &str = "https://github.com/sponsors/AaronKrick5";
 
 /// One short text that identifies the build.
 pub fn summary() -> String {
@@ -24,5 +33,13 @@ mod tests {
         assert!(s.contains(VERSION));
         assert!(s.starts_with("SideClock "));
         assert!(s.contains(ARCH));
+    }
+
+    #[test]
+    fn links_are_https_github() {
+        for url in [REPOSITORY_URL, ISSUES_URL, SPONSOR_URL] {
+            assert!(url.starts_with("https://github.com/"), "{url}");
+        }
+        assert_eq!(REPOSITORY_URL, "https://github.com/AaronKrick5/SideClock");
     }
 }

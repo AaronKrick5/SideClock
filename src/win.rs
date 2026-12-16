@@ -45,23 +45,24 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GW_HWNDPREV,
     GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, HICON, HWND_TOPMOST, ICONINFO,
-    IDC_ARROW, IDYES, IsIconic, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, MSG, MessageBoxW,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, HICON, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDYES, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND,
+    MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY,
+    MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -1159,20 +1160,27 @@ pub fn clock_point(monitor: Rect, dpi: u32, settings: &ClockSettings) -> (i32, i
 /// One clock window. The window is destroyed when this value is dropped.
 pub struct ClockWindow {
     hwnd: isize,
+    /// Desktop-only clock: not "always on top", kept directly above the
+    /// desktop in the window order, so that all windows cover it (FR-11a).
+    desktop_only: bool,
 }
 
 impl ClockWindow {
     /// Create a hidden clock window. It shows after the first `draw`.
-    pub fn create() -> Result<ClockWindow, String> {
+    pub fn create(desktop_only: bool) -> Result<ClockWindow, String> {
+        // Layered: transparent pixels. Topmost: above normal windows (not for
+        // a desktop-only clock). Tool window: no taskbar button and not in
+        // Alt+Tab. No activate: never takes the keyboard focus.
+        let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if !desktop_only {
+            ex_style |= WS_EX_TOPMOST;
+        }
         // SAFETY: valid class name and styles. No parent window.
         let hwnd = unsafe {
             let module = GetModuleHandleW(PCWSTR::null()).map_err(|e| e.to_string())?;
             let instance: HINSTANCE = module.into();
             CreateWindowExW(
-                // Layered: transparent pixels. Topmost: above normal windows.
-                // Tool window: no taskbar button and not in Alt+Tab.
-                // No activate: never takes the keyboard focus.
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ex_style,
                 CLOCK_CLASS,
                 w!("SideClock clock"),
                 WS_POPUP,
@@ -1189,7 +1197,19 @@ impl ClockWindow {
         };
         Ok(ClockWindow {
             hwnd: hwnd.0 as isize,
+            desktop_only,
         })
+    }
+
+    /// Put a desktop-only clock directly in front of the desktop in the
+    /// window order: behind all other windows. Nothing changes if the clock
+    /// is already in that place. Called after each draw and at each
+    /// full-screen check (one time each second), so that the clock returns
+    /// after "Show desktop" (Win+D) or a click on the desktop.
+    pub fn place_above_desktop(&self) {
+        if self.desktop_only {
+            place_above_desktop(hwnd_from(self.hwnd));
+        }
     }
 
     /// Put the clock directly in front of the given "always on top" window,
@@ -1409,7 +1429,11 @@ impl ClockWindow {
                             }
                             // The clock is never raised to the top here. A
                             // raise would put it above the taskbar.
-                            place_below_taskbar(hwnd, monitor);
+                            if self.desktop_only {
+                                place_above_desktop(hwnd);
+                            } else {
+                                place_below_taskbar(hwnd, monitor);
+                            }
                             Ok(Rect {
                                 left: x,
                                 top: y,
@@ -1489,6 +1513,104 @@ fn place_below_taskbar(clock: HWND, monitor: Rect) {
             )
         };
     }
+}
+
+/// Window class names of the desktop. The desktop icons are in a
+/// `SHELLDLL_DefView` window inside `Progman` or inside a `WorkerW` window
+/// (this changes with the Windows version and the wallpaper slideshow).
+const DESKTOP_CLASS: PCWSTR = w!("Progman");
+const DESKTOP_WORKER_CLASS: PCWSTR = w!("WorkerW");
+const DESKTOP_ICONS_CLASS: PCWSTR = w!("SHELLDLL_DefView");
+
+/// The top-level window that holds the desktop icons. None if Windows
+/// Explorer does not run.
+fn desktop_window() -> Option<HWND> {
+    let has_icons = |hwnd: HWND| {
+        // SAFETY: valid class name; `hwnd` is a window from a search.
+        unsafe { FindWindowExW(Some(hwnd), None, DESKTOP_ICONS_CLASS, PCWSTR::null()) }
+            .is_ok_and(|h| !h.0.is_null())
+    };
+    // SAFETY: valid class name.
+    let progman = unsafe { FindWindowW(DESKTOP_CLASS, PCWSTR::null()) }
+        .ok()
+        .filter(|h| !h.0.is_null());
+    if let Some(p) = progman
+        && has_icons(p)
+    {
+        return Some(p);
+    }
+    let mut previous: Option<HWND> = None;
+    // A limit, so that an unexpected window list cannot cause an endless loop.
+    for _ in 0..64 {
+        // SAFETY: valid class name. `previous` is a window from this same search.
+        let found = unsafe { FindWindowExW(None, previous, DESKTOP_WORKER_CLASS, PCWSTR::null()) };
+        let Ok(hwnd) = found else { break };
+        if hwnd.0.is_null() {
+            break;
+        }
+        if has_icons(hwnd) {
+            return Some(hwnd);
+        }
+        previous = Some(hwnd);
+    }
+    progman
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    // SAFETY: only reads a window style. A closed window gives 0.
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    ex_style & WS_EX_TOPMOST.0 != 0
+}
+
+/// Put the clock directly in front of the desktop window in the window
+/// order (method A, FR-11a). The clock never becomes "always on top".
+fn place_above_desktop(clock: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let insert_after = match desktop_window() {
+        Some(desktop) => {
+            // SAFETY: only reads the window order.
+            let previous = unsafe { GetWindow(desktop, GW_HWNDPREV) };
+            match previous {
+                Ok(h) if h == clock => return,
+                // Insert after a window: the clock is then directly behind
+                // that window and directly in front of the desktop. Never
+                // after an "always on top" window: the clock would become
+                // "always on top" too. Then the desktop is in front of all
+                // normal windows (for example after "Show desktop"), and the
+                // clock goes to the front of the normal windows.
+                Ok(h) if !h.0.is_null() && !is_topmost(h) => h,
+                _ => HWND_TOP,
+            }
+        }
+        // No desktop window (Explorer does not run): behind all windows.
+        None => HWND_BOTTOM,
+    };
+    // SAFETY: valid window handles. Position and size do not change.
+    let _ = unsafe { SetWindowPos(clock, Some(insert_after), 0, 0, 0, 0, flags) };
+    if is_topmost(clock) {
+        // Safety net: a desktop-only clock must not stay "always on top".
+        // SAFETY: valid window handle.
+        let _ = unsafe { SetWindowPos(clock, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags) };
+    }
+}
+
+/// Open a web address in the default browser (links in the settings
+/// window). Only `https://` addresses are opened.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    // SAFETY: valid strings that live until the call returns. No window.
+    let _ = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(url),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
 }
 
 impl Drop for ClockWindow {

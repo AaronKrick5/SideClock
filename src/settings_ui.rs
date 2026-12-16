@@ -80,6 +80,11 @@ pub struct SettingsState {
     /// Bottom edge of the tab content in the last frame (points). Used by
     /// the test that checks the default window size.
     content_bottom: f32,
+    /// Right edge of the tab content in the last frame (points).
+    content_right: f32,
+    /// Web addresses that the user clicked (About section). The window
+    /// program opens them in the browser.
+    open_requests: Vec<String>,
     /// Text in the color fields while the user types.
     text_hex: String,
     background_hex: String,
@@ -128,9 +133,16 @@ impl SettingsState {
             font_shown: String::new(),
             font_list_target: None,
             content_bottom: 0.0,
+            content_right: 0.0,
+            open_requests: Vec::new(),
             text_hex: String::new(),
             background_hex: String::new(),
         }
+    }
+
+    /// Web addresses that the user clicked since the last call.
+    pub fn take_open_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.open_requests)
     }
 
     /// Use settings that were changed outside the window (for example in the
@@ -168,15 +180,33 @@ impl SettingsState {
                     Tab::Appearance => self.clock_settings_tab(ui, Part::Appearance),
                 });
             self.content_bottom = output.inner_rect.top() + output.content_size.y;
+            self.content_right = output.inner_rect.left() + output.content_size.x;
         });
 
         self.config != before
     }
 
+    /// System tab: General first (user decision 2026-12-16), Monitors,
+    /// then About.
     fn system_tab(&mut self, ui: &mut Ui) {
+        self.general_section(ui);
+        ui.add_space(16.0);
         self.monitors_section(ui);
         ui.add_space(16.0);
-        self.general_section(ui);
+        self.about_section(ui);
+    }
+
+    fn about_section(&mut self, ui: &mut Ui) {
+        ui.heading("About");
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::buildinfo::summary());
+            ui.add_space(8.0);
+            for (text, url) in ABOUT_LINKS {
+                if ui.link(text).on_hover_text(url).clicked() {
+                    self.open_requests.push(url.to_string());
+                }
+            }
+        });
     }
 
     fn monitors_section(&mut self, ui: &mut Ui) {
@@ -197,14 +227,42 @@ impl SettingsState {
                     );
                     return;
                 }
+                // One row: the clock choice and the desktop-only choice.
                 let mut enabled = self.config.is_enabled(&m.model, &m.instance, m.same_model);
-                if ui
-                    .checkbox(&mut enabled, format!("Show clock on {}", m.label))
-                    .changed()
-                {
+                let mut desktop_only =
                     self.config
-                        .set_enabled(&m.model, &m.instance, &m.name, m.same_model, enabled);
-                }
+                        .is_desktop_only(&m.model, &m.instance, m.same_model);
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut enabled, format!("Show clock on {}", m.label))
+                        .changed()
+                    {
+                        self.config.set_enabled(
+                            &m.model,
+                            &m.instance,
+                            &m.name,
+                            m.same_model,
+                            enabled,
+                        );
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Checkbox::new(&mut desktop_only, "Desktop only"),
+                        )
+                        .on_hover_text(DESKTOP_ONLY_HELP)
+                        .on_disabled_hover_text(DESKTOP_ONLY_HELP)
+                        .changed()
+                    {
+                        self.config.set_desktop_only(
+                            &m.model,
+                            &m.instance,
+                            &m.name,
+                            m.same_model,
+                            desktop_only,
+                        );
+                    }
+                });
                 let mut own = self
                     .config
                     .custom_settings(&m.model, &m.instance, m.same_model)
@@ -517,12 +575,16 @@ impl SettingsState {
                 });
                 ui.end_row();
 
+                // A number field, no slider (user decision 2026-12-16):
+                // drag left or right to change it, or click and type.
                 ui.label("Text size");
                 ui.add(
-                    egui::Slider::new(&mut s.font_size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                        .integer()
+                    egui::DragValue::new(&mut s.font_size)
+                        .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                        .speed(0.5)
                         .suffix(" pt"),
-                );
+                )
+                .on_hover_text("Drag left or right, or click and type a number.");
                 ui.end_row();
 
                 ui.label("Text color");
@@ -552,6 +614,7 @@ impl SettingsState {
             "Hide clock for full-screen applications",
         );
         ui.weak("When this is off, the clock stays in front of full-screen windows.");
+        ui.weak("Desktop-only clocks are always behind all windows.");
         ui.add_space(8.0);
         ui.label("Start at sign-in comes in build M5.");
     }
@@ -562,6 +625,17 @@ impl SettingsState {
 fn format_field_id(kind: &str, target: Target) -> egui::Id {
     egui::Id::unique(("format field", kind, target))
 }
+
+/// Hover text of the "Desktop only" checkbox.
+const DESKTOP_ONLY_HELP: &str = "The clock is behind all windows. It shows only where the \
+desktop is visible. It is in front of the desktop icons.";
+
+/// Links in the About section (text, address).
+const ABOUT_LINKS: [(&str, &str); 3] = [
+    ("Project page", crate::buildinfo::REPOSITORY_URL),
+    ("Report a problem", crate::buildinfo::ISSUES_URL),
+    ("Sponsor", crate::buildinfo::SPONSOR_URL),
+];
 
 /// Windows format patterns for the help list (pattern, meaning).
 const PATTERN_HELP: [(&str, &str); 14] = [
@@ -950,7 +1024,13 @@ mod tests {
                 state.tab = tab;
                 state.target = target;
                 let height = needed_height(&ctx, &mut state) * factor;
-                eprintln!("{tab:?} {target:?}: {height:.0}");
+                // DejaVu Sans is wider than Segoe UI: no factor for the width.
+                let width = state.content_right + 8.0;
+                eprintln!("{tab:?} {target:?}: {width:.0} x {height:.0}");
+                assert!(
+                    width <= WINDOW_SIZE[0],
+                    "{tab:?} {target:?} needs {width:.0} points width"
+                );
                 if height > highest.0 {
                     highest = (height, format!("{tab:?} {target:?}"));
                 }
@@ -1023,6 +1103,49 @@ mod tests {
             text_shown(&output, "Favorites"),
             "after a change from outside"
         );
+    }
+
+    /// Top edge of the first drawn text with these exact words.
+    fn text_top(output: &egui::FullOutput, words: &str) -> Option<f32> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.text() == words => Some(t.pos.y),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn system_tab_shows_general_monitors_about_in_this_order() {
+        // User decision 2026-12-16: General first. Desktop only per monitor.
+        let Some(ctx) = context() else {
+            return;
+        };
+        let mut state = state();
+        state.tab = Tab::System;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                WINDOW_SIZE.into(),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input.clone(), |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(input, |ui| {
+            state.ui(ui);
+        });
+        output.textures_delta.clear();
+        let top = |words| text_top(&output, words).unwrap_or_else(|| panic!("{words} not shown"));
+        assert!(top("General") < top("Monitors"));
+        assert!(top("Monitors") < top("About"));
+        assert!(top("Desktop only") > top("Monitors"));
+        for (text, _) in ABOUT_LINKS {
+            assert!(top(text) > top("About"));
+        }
     }
 
     #[test]
