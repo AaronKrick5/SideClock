@@ -212,7 +212,7 @@ pub fn run(restarted: bool) {
         }) => previous_ended_without_exit,
         Ok(win::InstanceLock::Busy) => {
             // The running clock program owns the log size check.
-            logging::init_shared(log_path);
+            logging::init_shared(log_path.clone());
             if !second_start() {
                 return;
             }
