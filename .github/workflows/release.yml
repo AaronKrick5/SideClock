@@ -96,6 +96,9 @@ jobs:
             echo "CHANGELOG.md has no section for $version" >&2
             exit 1
           fi
+          # SignPath Foundation: the release page must name the code signing policy.
+          printf '\n---\n\n[Code signing policy](https://github.com/%s/blob/main/CODE_SIGNING.md) · [Privacy policy](https://github.com/%s/blob/main/PRIVACY.md)\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY" >> notes.md
           cat notes.md
       - name: Create the release
         env:
