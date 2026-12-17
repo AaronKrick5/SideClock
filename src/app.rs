@@ -1231,7 +1231,15 @@ pub fn make_clock_text(config: &ClockSettings) -> ClockText {
                     date_problem = Some(format!("date format '{p}': {reason}"));
                     return None;
                 }
-                let text = win::format_date(&now, Some(p));
+                // `W` / `WW` is SideClock's week code: put the number in first.
+                let pattern = if timefmt::pattern_has_week(p) {
+                    let week =
+                        timefmt::week_number(now.year(), now.month(), now.day(), win::week_rule());
+                    timefmt::with_week(p, week)
+                } else {
+                    p.to_string()
+                };
+                let text = win::format_date(&now, Some(&pattern));
                 if text.is_none() {
                     date_problem = Some(format!("date format '{p}': Windows cannot use it"));
                 }
