@@ -26,8 +26,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Globalization::{
-    DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS,
-    TIME_NOSECONDS,
+    DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx, GetTimeFormatEx,
+    LOCALE_IFIRSTDAYOFWEEK, LOCALE_IFIRSTWEEKOFYEAR, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -1026,6 +1026,15 @@ impl LocalTime {
     pub fn millisecond(&self) -> u16 {
         self.0.wMilliseconds
     }
+    pub fn year(&self) -> i32 {
+        i32::from(self.0.wYear)
+    }
+    pub fn month(&self) -> u32 {
+        u32::from(self.0.wMonth)
+    }
+    pub fn day(&self) -> u32 {
+        u32::from(self.0.wDay)
+    }
 }
 
 /// The current local time.
@@ -1090,6 +1099,31 @@ pub fn format_date(now: &LocalTime, pattern: Option<&str>) -> Option<String> {
         )
     };
     (count > 1).then(|| String::from_utf16_lossy(&buffer[..(count as usize - 1)]))
+}
+
+/// One number value of the user's regional settings, or None.
+fn locale_number(kind: u32) -> Option<u32> {
+    let mut buffer = [0u16; 8];
+    // SAFETY: null locale name = user default locale (with the user's own
+    // changes in Settings). The buffer is a valid slice.
+    let count = unsafe { GetLocaleInfoEx(PCWSTR::null(), kind, Some(&mut buffer)) };
+    if count < 2 {
+        return None;
+    }
+    String::from_utf16_lossy(&buffer[..(count as usize - 1)])
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The week rule of the Windows regional settings: first day of the week
+/// and which week is week 1. Read at each use, so a change in Settings is
+/// used at the next tick.
+pub fn week_rule() -> crate::timefmt::WeekRule {
+    crate::timefmt::WeekRule::from_locale(
+        locale_number(LOCALE_IFIRSTDAYOFWEEK).unwrap_or(6),
+        locale_number(LOCALE_IFIRSTWEEKOFYEAR).unwrap_or(0),
+    )
 }
 
 /// Local date and time for the log file.

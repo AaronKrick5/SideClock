@@ -793,7 +793,7 @@ const ABOUT_LINKS: [(&str, &str); 3] = [
 ];
 
 /// Windows format patterns for the help list (pattern, meaning).
-const PATTERN_HELP: [(&str, &str); 14] = [
+const PATTERN_HELP: [(&str, &str); 15] = [
     ("H / HH", "hour 0-23 / 00-23"),
     ("h / hh", "hour 1-12 / 01-12"),
     ("m / mm", "minute 0-59 / 00-59"),
@@ -807,6 +807,7 @@ const PATTERN_HELP: [(&str, &str); 14] = [
     ("MMMM", "month name (January)"),
     ("yy", "year, 2 digits"),
     ("yyyy", "year, 4 digits"),
+    ("W / WW", "week 1-53 / 01-53 (regional rule)"),
     ("'text'", "text as written"),
 ];
 
