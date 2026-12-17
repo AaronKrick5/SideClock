@@ -28,8 +28,8 @@ clock on the monitors you choose, and nothing on the rest.
 2. Put the file in a folder of your own, for example `%LOCALAPPDATA%\Programs\SideClock`. You
    can rename it to `SideClock.exe`. Use a folder that you can write to without administrator
    rights (not `Program Files`), so that updates can replace the file.
-3. Start it. At the first start SideClock asks which monitors get a clock, and if it should
-   start when you sign in.
+3. Start it. At the first start SideClock asks which monitors get a clock, if it should
+   start when you sign in, and if it should check GitHub for updates once a week.
 
 The program file is not signed yet (see [Code signing policy](#code-signing-policy)). When you
 start it the first time, Windows can show "Windows protected your PC". Select **More info**, then

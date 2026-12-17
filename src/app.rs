@@ -680,7 +680,7 @@ fn show_menu() {
 
 /// Initial setup: at first start, and from the "Initial setup" button in the
 /// settings window (user decision 2026-12-16). Asks for each monitor if it
-/// gets a clock, then about the start at sign-in.
+/// gets a clock, then about the start at sign-in and the weekly update check.
 fn ask_selection() {
     let Some(monitors) = with_app(|app| {
         app.refresh_monitors();
@@ -726,6 +726,24 @@ fn ask_selection() {
         )),
         Err(error) => log(&format!("start at sign-in: {error}")),
     }
+
+    // Then the weekly update check (user decision 2026-12-17: SignPath
+    // Foundation rule, a connection the user did not choose must be shown at
+    // installation and can be turned off).
+    let yes = win::ask_yes_no(
+        TITLE,
+        "Check GitHub for a new SideClock version once a week?\n\n\
+         SideClock sends no personal data. GitHub sees your IP address, as with \
+         any web page. Updates install only after your OK.\n\n\
+         You can change this later in Settings > System > General.",
+    );
+    with_app(|app| {
+        app.config.check_updates = yes;
+        app.save();
+    });
+    log(&format!(
+        "update check: weekly check set to {yes} in the initial setup"
+    ));
 }
 
 impl App {

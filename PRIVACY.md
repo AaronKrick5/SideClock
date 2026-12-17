@@ -14,8 +14,8 @@ no advertising.
 
 SideClock connects to the network only for updates, and only to GitHub:
 
-- **Weekly update check** (on by default; turn off in Settings > System > General > Check for
-  updates weekly) and **Check for updates...** in the menu: one HTTPS request to
+- **Weekly update check** (asked at the first start; change it later in Settings > System >
+  General > Check for updates weekly) and **Check for updates...** in the menu: one HTTPS request to
   `api.github.com` for the latest SideClock release.
 - **Install an update** (only after you select it): download of the new program file and of
   `SHA256SUMS.txt` from the SideClock release page on `github.com`.
