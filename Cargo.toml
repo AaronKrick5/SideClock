@@ -1,6 +1,6 @@
 [package]
 name = "sideclock"
-version = "1.1.0-rc.1"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "A clock overlay for Windows 11 that shows only on the monitors you select."

@@ -2,7 +2,7 @@
 
 The release workflow uses the section of a version as its release notes.
 
-## [1.1.0] - unreleased
+## [1.1.0] - 2026-12-17
 
 - Week number in the custom date format: `W` (1-53) or `WW` (01-53), for example
   `ddd d MMM 'Wk' WW`. The week rule (first day of the week, which week is week 1) comes from
