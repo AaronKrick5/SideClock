@@ -2,7 +2,7 @@
 
 The release workflow uses the section of a version as its release notes.
 
-## [1.1.2] - unreleased
+## [1.1.2] - 2026-12-17
 
 - Exit also closes an open settings window, so no SideClock process stays running (for example
   when you want to move or rename the program folder). An update closes it too.
