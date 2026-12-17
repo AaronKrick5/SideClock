@@ -271,6 +271,36 @@ pub fn focus_settings_window() -> bool {
     }
 }
 
+/// Ask every open settings window to close (used by "Exit" and after an
+/// update, user decision 2026-12-17). The settings window saves a pending
+/// change when it closes. Message boxes of the settings program have the
+/// same title, so dialog windows (class `#32770`) are skipped. Returns the
+/// number of windows asked.
+pub fn close_settings_windows() -> usize {
+    let mut handles: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only uses the vector pointer during this call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_window),
+            LPARAM(&mut handles as *mut Vec<HWND> as isize),
+        );
+    }
+    let mut asked = 0;
+    for hwnd in handles {
+        let mut buffer = [0u16; 128];
+        // SAFETY: valid buffer. A closed window gives 0 characters.
+        let length = unsafe { GetWindowTextW(hwnd, &mut buffer) }.max(0) as usize;
+        if wide_to_string(&buffer[..length]) != SETTINGS_TITLE || class_name(hwnd) == "#32770" {
+            continue;
+        }
+        // SAFETY: posting a message with no pointers is safe.
+        if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+            asked += 1;
+        }
+    }
+    asked
+}
+
 /// Open the settings window: bring an open one to the front, or start this
 /// program again with the settings argument.
 pub fn open_settings(argument: &str) -> Result<(), String> {

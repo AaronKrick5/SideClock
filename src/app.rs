@@ -322,6 +322,8 @@ fn handle_update_result() {
                     .arg(crate::UPDATED_ARGUMENT)
                     .spawn()
             });
+            // The settings window runs the old program file: close it too.
+            close_settings_windows();
             match started {
                 Ok(_) => win::quit(),
                 Err(error) => {
@@ -581,6 +583,16 @@ pub fn run(restarted: bool, updated: bool) {
     log("stop");
 }
 
+/// Close an open settings window, so that no SideClock process stays after
+/// "Exit" (user report 2026-12-17: the folder could not be renamed). Not used
+/// when the settings window itself ends the clock ("Remove SideClock").
+fn close_settings_windows() {
+    let asked = win::close_settings_windows();
+    if asked > 0 {
+        log(&format!("exit: settings window asked to close ({asked})"));
+    }
+}
+
 fn handle_event(event: Event) {
     match event {
         Event::Tick => {
@@ -649,6 +661,7 @@ fn show_menu() {
     match choice {
         MENU_EXIT => {
             log("exit selected in menu");
+            close_settings_windows();
             win::quit();
         }
         MENU_SETTINGS => open_settings_window("from menu"),
