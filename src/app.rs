@@ -199,6 +199,9 @@ enum UpdateOutcome {
 
 static UPDATE_RESULT: std::sync::Mutex<Option<UpdateOutcome>> = std::sync::Mutex::new(None);
 static UPDATE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True while the initial setup questions are open. The automatic update
+/// check waits until the user has answered (timers still run in a message box).
+static SETUP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn now_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -208,6 +211,9 @@ fn now_seconds() -> u64 {
 
 /// Automatic check: only when on in the settings and a week has passed.
 fn maybe_check_for_update() {
+    if SETUP_OPEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     let on = with_app(|app| app.config.check_updates).unwrap_or(false);
     if !on {
         return;
@@ -680,8 +686,14 @@ fn show_menu() {
 
 /// Initial setup: at first start, and from the "Initial setup" button in the
 /// settings window (user decision 2026-12-16). Asks for each monitor if it
-/// gets a clock, then about the start at sign-in.
+/// gets a clock, then about the start at sign-in and the weekly update check.
 fn ask_selection() {
+    SETUP_OPEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    ask_setup_questions();
+    SETUP_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn ask_setup_questions() {
     let Some(monitors) = with_app(|app| {
         app.refresh_monitors();
         app.monitors.clone()
@@ -726,6 +738,24 @@ fn ask_selection() {
         )),
         Err(error) => log(&format!("start at sign-in: {error}")),
     }
+
+    // Then the weekly update check (user decision 2026-12-17: SignPath
+    // Foundation rule, a connection the user did not choose must be shown at
+    // installation and can be turned off).
+    let yes = win::ask_yes_no(
+        TITLE,
+        "Check GitHub for a new SideClock version once a week?\n\n\
+         SideClock sends no personal data. GitHub sees your IP address, as with \
+         any web page. Updates install only after your OK.\n\n\
+         You can change this later in Settings > System > General.",
+    );
+    with_app(|app| {
+        app.config.check_updates = yes;
+        app.save();
+    });
+    log(&format!(
+        "update check: weekly check set to {yes} in the initial setup"
+    ));
 }
 
 impl App {

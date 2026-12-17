@@ -2,6 +2,13 @@
 
 The release workflow uses the section of a version as its release notes.
 
+## [1.1.1] - 2026-12-17
+
+- The first start (and Initial setup) now also asks if SideClock should check GitHub for a new
+  version once a week. It explains what the check sends. Existing settings do not change.
+- Code signing policy and privacy policy (`CODE_SIGNING.md`, `PRIVACY.md`), in preparation for
+  signed program files.
+
 ## [1.1.0] - 2026-12-17
 
 - Week number in the custom date format: `W` (1-53) or `WW` (01-53), for example
