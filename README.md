@@ -31,10 +31,12 @@ clock on the monitors you choose, and nothing on the rest.
 3. Start it. At the first start SideClock asks which monitors get a clock, and if it should
    start when you sign in.
 
-The program file is not signed. When you start it the first time, Windows can show
-"Windows protected your PC". Select **More info**, then **Run anyway**. The source code and the
-automated build of each release are public in this repository. To check a download, compare its
-SHA-256 value with `SHA256SUMS.txt` in the release:
+The program file is not signed yet (see [Code signing policy](#code-signing-policy)). When you
+start it the first time, Windows can show "Windows protected your PC". Select **More info**, then
+**Run anyway**. If Smart App Control is on (Windows Security > App & browser control), it blocks
+unsigned programs with no option to run them. The source code and the automated build of each
+release are public in this repository. To check a download, compare its SHA-256 value with
+`SHA256SUMS.txt` in the release:
 
 ```
 Get-FileHash .\SideClock-x64.exe -Algorithm SHA256
@@ -55,7 +57,7 @@ Once a week SideClock asks GitHub for a newer release (Settings > System > Gener
 updates weekly). If there is one, a notification appears. Click it to install: SideClock
 downloads the new program file from the release, checks its SHA-256 value, puts it in place, and
 starts again. Your settings stay. Nothing is installed without your OK. SideClock sends no other
-data anywhere.
+data anywhere. See the [privacy policy](PRIVACY.md).
 
 ## Remove
 
@@ -93,6 +95,12 @@ GitHub Actions. A version tag (`v1.2.3`) makes a release with the program files 
 
 The automated build checks all components for security advisories and for licenses
 (`deny.toml`). Dependabot proposes component updates each week.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). Team roles, what is signed, and the privacy policy:
+[CODE_SIGNING.md](CODE_SIGNING.md).
 
 ## License
 
