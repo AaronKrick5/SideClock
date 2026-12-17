@@ -2,7 +2,7 @@
 
 The release workflow uses the section of a version as its release notes.
 
-## [1.1.1] - unreleased
+## [1.1.1] - 2026-12-17
 
 - The first start (and Initial setup) now also asks if SideClock should check GitHub for a new
   version once a week. It explains what the check sends. Existing settings do not change.
