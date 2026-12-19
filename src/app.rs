@@ -4,6 +4,7 @@
 use crate::buildinfo;
 use crate::config::{self, ClockSettings, Config, Loaded};
 use crate::fullscreen;
+use crate::geometry;
 use crate::instance::{self, Running, StartAtSignIn};
 use crate::logging;
 use crate::monitors::{self, Monitor};
@@ -23,7 +24,18 @@ const MENU_SHOW_DATE: usize = 6;
 const MENU_SHOW_SECONDS: usize = 7;
 const MENU_SETTINGS: usize = 8;
 const MENU_CHECK_UPDATES: usize = 10;
+const MENU_LOCK_POSITION: usize = 11;
 const MENU_MONITOR_BASE: usize = 100;
+/// Click-through items, one per monitor with a clock (build P1).
+const MENU_CLICK_THROUGH_BASE: usize = 200;
+/// Distance offset from the bottom edge that puts the clock above the Windows
+/// 11 taskbar (48 px at 100 % scaling), and the default distance (build P1,
+/// user decisions 2026-12-19).
+const ABOVE_TASKBAR_OFFSET: i32 = 50;
+const BELOW_TASKBAR_OFFSET: i32 = 10;
+/// A clock dropped this close to the middle of the monitor (1/96 inch) is
+/// centered.
+const CENTER_SNAP: i32 = 16;
 /// Number of extra checks (one each second) when Windows gives no hardware
 /// data for a monitor.
 const MAX_RETRIES: u32 = 30;
@@ -635,6 +647,9 @@ fn handle_event(event: Event) {
             with_app(|app| app.place_desktop_clocks("foreground change"));
         }
         Event::Menu => show_menu(),
+        Event::DragEnd(hwnd) => {
+            with_app(|app| app.finish_drag(hwnd));
+        }
         Event::Select => ask_selection(),
         Event::SettingsChanged => {
             with_app(|app| {
@@ -665,6 +680,38 @@ fn show_menu() {
             win::quit();
         }
         MENU_SETTINGS => open_settings_window("from menu"),
+        MENU_LOCK_POSITION => {
+            with_app(|app| {
+                app.config.position_locked = !app.config.position_locked;
+                log(&format!(
+                    "option: lock position = {}",
+                    app.config.position_locked
+                ));
+                app.save();
+                app.draw_all();
+            });
+        }
+        id if (MENU_CLICK_THROUGH_BASE..MENU_CLICK_THROUGH_BASE + 100).contains(&id) => {
+            if let Some(monitor) = monitors.get(id - MENU_CLICK_THROUGH_BASE) {
+                with_app(|app| {
+                    let same_model = monitors::count_model(&app.monitors, &monitor.model);
+                    let on =
+                        !app.config
+                            .is_click_through(&monitor.model, &monitor.instance, same_model);
+                    if app.config.set_click_through(
+                        &monitor.model,
+                        &monitor.instance,
+                        &monitor.name,
+                        same_model,
+                        on,
+                    ) {
+                        log(&format!("option: click-through on {} = {on}", monitor.name));
+                        app.save();
+                    }
+                    app.draw_all();
+                });
+            }
+        }
         MENU_CHECK_UPDATES => start_update_check(true),
         MENU_SHOW_DATE | MENU_SHOW_SECONDS => {
             with_app(|app| {
@@ -684,7 +731,7 @@ fn show_menu() {
                 app.arm_timer();
             });
         }
-        id if id >= MENU_MONITOR_BASE => {
+        id if (MENU_MONITOR_BASE..MENU_CLICK_THROUGH_BASE).contains(&id) => {
             if let Some(monitor) = monitors.get(id - MENU_MONITOR_BASE) {
                 with_app(|app| {
                     let enabled = !app.is_selected(monitor);
@@ -739,6 +786,9 @@ fn ask_setup_questions() {
         );
     }
 
+    // Then the clock above or below the taskbar (build P1).
+    ask_taskbar_position();
+
     // Then the start at sign-in (user decision 2026-12-16).
     let yes = win::ask_yes_no(
         TITLE,
@@ -771,7 +821,147 @@ fn ask_setup_questions() {
     ));
 }
 
+/// Initial setup (build P1, user decisions 2026-12-19): if the taskbar hides
+/// automatically, ask if the clock goes above the taskbar (offset 50) or
+/// below it (offset 10, the taskbar covers it when in view). If the taskbar
+/// is always in view, the clock goes above it without a question (it would
+/// always be covered). Changes the default settings only.
+fn ask_taskbar_position() {
+    let Some((vertical, current)) =
+        with_app(|app| (app.config.defaults.vertical, app.config.defaults.offset_y))
+    else {
+        return;
+    };
+    if vertical != config::VerticalEdge::Bottom {
+        log("taskbar question: not asked, the default position is at the top edge");
+        return;
+    }
+    let auto_hide = win::taskbar_auto_hide();
+    let offset = if auto_hide {
+        let above = win::ask_yes_no(
+            TITLE,
+            "The Windows taskbar is set to hide automatically.\n\n\
+             Put the clock above the taskbar?\n\n\
+             Yes = above the taskbar (50 px from the bottom edge). The clock stays in \
+             view when the taskbar slides up.\n\
+             No = at the bottom edge (10 px). The taskbar covers the clock when it \
+             slides up.\n\n\
+             You can change this later in Settings > Position.",
+        );
+        if above {
+            ABOVE_TASKBAR_OFFSET
+        } else {
+            BELOW_TASKBAR_OFFSET
+        }
+    } else if current >= ABOVE_TASKBAR_OFFSET {
+        log(&format!(
+            "taskbar question: taskbar always in view, distance {current} kept (above the taskbar)"
+        ));
+        return;
+    } else {
+        ABOVE_TASKBAR_OFFSET
+    };
+    with_app(|app| {
+        app.config.defaults.offset_y = offset;
+        app.save();
+        app.draw_all();
+    });
+    log(&format!(
+        "taskbar question: auto-hide {}, distance from the bottom edge set to {offset} (default settings)",
+        if auto_hide { "on" } else { "off (not asked)" }
+    ));
+}
+
 impl App {
+    /// Move a clock to where the user dropped it (build P1): save the new
+    /// position as edge, side, and distances. The clock's own settings
+    /// change. A clock that uses the default settings gets own settings,
+    /// except when it is on the only monitor: then the default settings
+    /// change (user decision 2026-12-19).
+    fn finish_drag(&mut self, hwnd: isize) {
+        let Some(clock) = self.clocks.iter().find(|c| c.window.handle() == hwnd) else {
+            return;
+        };
+        let Some(monitor) = self
+            .monitors
+            .iter()
+            .find(|m| m.runtime_key() == clock.key)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(rect) = clock.window.rect() else {
+            return;
+        };
+        let same_model = monitors::count_model(&self.monitors, &monitor.model);
+        let own = self
+            .config
+            .custom_settings(&monitor.model, &monitor.instance, same_model)
+            .cloned();
+        let old_x = own.as_ref().unwrap_or(&self.config.defaults).offset_x;
+        let (vertical, horizontal, offset_x, offset_y) = geometry::placement_from_window(
+            monitor.rect,
+            rect,
+            monitor.dpi,
+            geometry::scale(CENTER_SNAP, monitor.dpi),
+            old_x,
+        );
+        let apply = |s: &mut ClockSettings| {
+            s.vertical = vertical;
+            s.horizontal = horizontal;
+            s.offset_x = offset_x;
+            s.offset_y = offset_y;
+        };
+        let target = match own {
+            Some(mut s) => {
+                apply(&mut s);
+                self.config.set_custom(
+                    &monitor.model,
+                    &monitor.instance,
+                    &monitor.name,
+                    same_model,
+                    Some(s),
+                );
+                "own settings"
+            }
+            None if self.monitors.len() == 1 => {
+                apply(&mut self.config.defaults);
+                "default settings (only monitor)"
+            }
+            None => {
+                let mut s = self.config.defaults.clone();
+                apply(&mut s);
+                self.config.set_custom(
+                    &monitor.model,
+                    &monitor.instance,
+                    &monitor.name,
+                    same_model,
+                    Some(s),
+                );
+                "own settings (new, from the default settings)"
+            }
+        };
+        let place = format!("{vertical:?} {horizontal:?}").to_lowercase();
+        log(&format!(
+            "position: clock on {} moved with the mouse to ({},{}): {place}, offset x={offset_x} y={offset_y}, saved in {target}",
+            monitor.name, rect.left, rect.top,
+        ));
+        self.save();
+        self.update_fullscreen();
+        self.draw_all();
+    }
+
+    /// Click-through in effect for the clock on this monitor: the saved
+    /// choice, but never while the position is unlocked (build P1).
+    fn click_through_active(&self, monitor: &Monitor) -> bool {
+        self.config.position_locked
+            && self.config.is_click_through(
+                &monitor.model,
+                &monitor.instance,
+                monitors::count_model(&self.monitors, &monitor.model),
+            )
+    }
+
     /// Settings (position, alignment) of the clock on this monitor.
     fn settings_for(&self, monitor: &Monitor) -> ClockSettings {
         self.config.clock_settings(
@@ -1081,8 +1271,15 @@ impl App {
     /// Draw the current time on all clock windows at their monitor positions.
     fn draw_all(&mut self) {
         let mut problems = Vec::new();
+        // Position lock and click-through (build P1).
+        win::set_drag_allowed(!self.config.position_locked);
         for clock in &self.clocks {
             let monitor = self.monitors.iter().find(|m| m.runtime_key() == clock.key);
+            if let Some(monitor) = monitor {
+                clock
+                    .window
+                    .set_click_through(self.click_through_active(monitor));
+            }
             match monitor {
                 Some(_) if clock.hidden_for_fullscreen => clock.window.hide(),
                 Some(monitor) => {
@@ -1212,6 +1409,40 @@ impl App {
         });
         items.push(separator());
         items.push(MenuItem {
+            id: MENU_LOCK_POSITION,
+            label: "Lock position".into(),
+            checked: self.config.position_locked,
+            enabled: true,
+            separator: false,
+        });
+        // Click-through per monitor with a clock (user decision 2026-12-19).
+        for (index, monitor) in self.monitors.iter().enumerate() {
+            if !self.is_selected(monitor) || index >= 100 {
+                continue;
+            }
+            let on = self.config.is_click_through(
+                &monitor.model,
+                &monitor.instance,
+                monitors::count_model(&self.monitors, &monitor.model),
+            );
+            let label = if self.config.position_locked {
+                format!("Click-through on {}", monitor.label())
+            } else {
+                format!(
+                    "Click-through on {} (off while the position is unlocked)",
+                    monitor.label()
+                )
+            };
+            items.push(MenuItem {
+                id: MENU_CLICK_THROUGH_BASE + index,
+                label,
+                checked: on,
+                enabled: true,
+                separator: false,
+            });
+        }
+        items.push(separator());
+        items.push(MenuItem {
             id: MENU_SETTINGS,
             label: "Settings...".into(),
             checked: false,
@@ -1313,6 +1544,9 @@ fn describe_config(c: &Config) -> String {
         if !m.hide_on_fullscreen {
             parts.push(format!("{} not hidden on full-screen", m.name));
         }
+        if m.click_through {
+            parts.push(format!("{} click-through", m.name));
+        }
         if let Some(own) = &m.custom {
             parts.push(format!(
                 "{} own settings = {}",
@@ -1326,6 +1560,9 @@ fn describe_config(c: &Config) -> String {
     }
     if c.developer_log {
         parts.push("developer logs on".into());
+    }
+    if !c.position_locked {
+        parts.push("position unlocked".into());
     }
     parts.join("; ")
 }
@@ -1358,6 +1595,9 @@ fn describe_changes(old: &Config, new: &Config) -> String {
                 m.name, m.hide_on_fullscreen
             ));
         }
+        if before.map_or(m.click_through, |b| b.click_through != m.click_through) {
+            parts.push(format!("click-through on {} = {}", m.name, m.click_through));
+        }
         if before.map(|b| &b.custom) != Some(&m.custom) {
             match &m.custom {
                 Some(c) => parts.push(format!(
@@ -1380,6 +1620,9 @@ fn describe_changes(old: &Config, new: &Config) -> String {
     }
     if old.developer_log != new.developer_log {
         parts.push(format!("developer logs = {}", new.developer_log));
+    }
+    if old.position_locked != new.position_locked {
+        parts.push(format!("lock position = {}", new.position_locked));
     }
     if parts.is_empty() {
         "other".into()

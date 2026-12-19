@@ -11,9 +11,10 @@ use crate::icon;
 use crate::monitors::{DisplayTarget, RawMonitor};
 use crate::render;
 use core::ffi::c_void;
+use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
@@ -38,6 +39,7 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, HMONITOR, LOGFONTW, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, ReleaseDC,
     SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
@@ -60,6 +62,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON, VK_RBUTTON,
+};
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
@@ -84,6 +90,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HTCLIENT, IDC_SIZEALL, SM_SWAPBUTTON, SWP_NOZORDER, SetCursor, SetWindowLongW, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_SETCURSOR,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MB_DEFBUTTON2, MB_ICONWARNING};
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -124,6 +134,9 @@ pub enum Event {
     UpdateResult,
     /// The user clicked the update balloon of the tray icon.
     BalloonClick,
+    /// The user moved the clock window with this handle with the mouse and
+    /// released the button (build P1). Save its new position.
+    DragEnd(isize),
 }
 
 type Handler = fn(Event);
@@ -162,6 +175,7 @@ const WM_APP_TRAY: u32 = WM_APP + 4;
 const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 5;
 const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 6;
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 7;
+const WM_APP_DRAG_END: u32 = WM_APP + 8;
 
 /// Identifier of the tray icon of this program.
 const TRAY_ICON_ID: u32 = 1;
@@ -559,6 +573,10 @@ unsafe extern "system" fn controller_proc(
             dispatch(Event::SettingsChanged);
             LRESULT(0)
         }
+        WM_APP_DRAG_END => {
+            dispatch(Event::DragEnd(wparam.0 as isize));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_KEEP_FRONT => {
             dispatch(Event::KeepFrontCheck);
             LRESULT(0)
@@ -608,6 +626,42 @@ unsafe extern "system" fn clock_proc(
     match msg {
         // A click must not give the keyboard focus to the clock.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // Position unlocked: a move cursor over the clock, and the left
+        // button moves it (build P1). Locked: a left click does nothing (FR-24).
+        WM_SETCURSOR
+            if DRAG_ALLOWED.load(Ordering::Relaxed) && (lparam.0 as u32 & 0xFFFF) == HTCLIENT =>
+        {
+            // SAFETY: a system cursor; no handle is released.
+            unsafe {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZEALL) {
+                    SetCursor(Some(cursor));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            drag_start(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            drag_step(hwnd);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            drag_step(hwnd);
+            drag_end(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_DRAG => {
+            // The timer follows the mouse also when Windows sends no mouse
+            // messages to the clock (it is never the foreground window), and
+            // ends the move when the button is up.
+            drag_step(hwnd);
+            if !primary_button_down() {
+                drag_end(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             if let Some(ctl) = controller() {
                 // SAFETY: posting a message with no pointers is safe.
@@ -631,6 +685,201 @@ unsafe extern "system" fn clock_proc(
         // SAFETY: the arguments are the unchanged arguments of this call.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Moving a clock with the mouse (build P1)
+// ---------------------------------------------------------------------------
+
+/// Timer of a clock window while it is moved with the mouse.
+const TIMER_DRAG: usize = 20;
+/// Time between position updates while a clock is moved.
+const DRAG_STEP_MS: u32 = 15;
+
+/// True while the position is unlocked: the left button moves a clock.
+static DRAG_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// Clock window that is being moved, or 0. A draw does not change the
+/// position of this window.
+static DRAG_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[derive(Clone, Copy)]
+struct DragState {
+    hwnd: isize,
+    /// Cursor position inside the window when the button went down.
+    grab: (i32, i32),
+    /// Monitor of the clock. The clock cannot leave it (FR-2, FR-5).
+    monitor: Rect,
+    moved: bool,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<DragState>> = const { Cell::new(None) };
+}
+
+/// Allow or stop moving the clocks with the mouse (position unlocked or locked).
+pub fn set_drag_allowed(allowed: bool) {
+    DRAG_ALLOWED.store(allowed, Ordering::Relaxed);
+}
+
+fn cursor_position() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    // SAFETY: pointer to a local structure.
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some((p.x, p.y))
+}
+
+fn window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    // SAFETY: pointer to a local structure. A closed window gives an error.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    })
+}
+
+/// Rectangle of the monitor that has the window (or is nearest to it).
+fn monitor_rect_of(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: valid window handle; `info` has the correct size field.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some(Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+    }
+}
+
+/// True while the primary mouse button is down (the right button if the
+/// buttons are swapped in the Windows settings).
+fn primary_button_down() -> bool {
+    // SAFETY: no pointers.
+    unsafe {
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        (GetAsyncKeyState(i32::from(key.0)) as u16) & 0x8000 != 0
+    }
+}
+
+fn drag_start(hwnd: HWND) {
+    if !DRAG_ALLOWED.load(Ordering::Relaxed) || DRAG.get().is_some() {
+        return;
+    }
+    let (Some(cursor), Some(rect), Some(monitor)) =
+        (cursor_position(), window_rect(hwnd), monitor_rect_of(hwnd))
+    else {
+        return;
+    };
+    DRAG.set(Some(DragState {
+        hwnd: hwnd.0 as isize,
+        grab: (cursor.0 - rect.left, cursor.1 - rect.top),
+        monitor,
+        moved: false,
+    }));
+    DRAG_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    // SAFETY: valid window handle of this thread, no callback function.
+    unsafe {
+        SetCapture(hwnd);
+        SetTimer(Some(hwnd), TIMER_DRAG, DRAG_STEP_MS, None);
+    }
+}
+
+/// Put the clock under the cursor, inside its monitor.
+fn drag_step(hwnd: HWND) {
+    let Some(mut drag) = DRAG.get() else { return };
+    if drag.hwnd != hwnd.0 as isize {
+        return;
+    }
+    let (Some(cursor), Some(rect)) = (cursor_position(), window_rect(hwnd)) else {
+        return;
+    };
+    let m = drag.monitor;
+    let x = (cursor.0 - drag.grab.0)
+        .min(m.right - rect.width())
+        .max(m.left);
+    let y = (cursor.1 - drag.grab.1)
+        .min(m.bottom - rect.height())
+        .max(m.top);
+    if (x, y) == (rect.left, rect.top) {
+        return;
+    }
+    // SAFETY: valid window handle. Size and window order do not change.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    drag.moved = true;
+    DRAG.set(Some(drag));
+}
+
+/// End the move. If the clock moved, the application saves the position.
+fn drag_end(hwnd: HWND) {
+    let Some(drag) = DRAG.get() else { return };
+    if drag.hwnd != hwnd.0 as isize {
+        return;
+    }
+    // Clear the state first: ReleaseCapture sends a message to this window.
+    DRAG.set(None);
+    DRAG_HWND.store(0, Ordering::Relaxed);
+    // SAFETY: valid window handle of this thread.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_DRAG);
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    if drag.moved
+        && let Some(ctl) = controller()
+    {
+        // SAFETY: posting a message with no pointers is safe.
+        let _ = unsafe {
+            PostMessageW(
+                Some(ctl),
+                WM_APP_DRAG_END,
+                WPARAM(drag.hwnd as usize),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Taskbar state (build P1)
+// ---------------------------------------------------------------------------
+
+/// True if the Windows taskbar is set to hide automatically. Windows 11 uses
+/// one setting for the taskbars of all monitors. False if Windows Explorer
+/// does not answer.
+pub fn taskbar_auto_hide() -> bool {
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `data` is a complete structure with the correct size field.
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };
+    (state as u32) & ABS_AUTOHIDE != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,6 +1654,34 @@ impl ClockWindow {
         };
     }
 
+    /// Window handle, to find the clock after a move with the mouse.
+    pub fn handle(&self) -> isize {
+        self.hwnd
+    }
+
+    /// Current window rectangle on the screen.
+    pub fn rect(&self) -> Option<Rect> {
+        window_rect(hwnd_from(self.hwnd))
+    }
+
+    /// Let mouse clicks go through the clock to the window below it, or not
+    /// (build P1). Nothing changes if the window already has that state.
+    pub fn set_click_through(&self, on: bool) {
+        let hwnd = hwnd_from(self.hwnd);
+        // SAFETY: valid window handle; only the extended style changes.
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let new = if on {
+                style | WS_EX_TRANSPARENT.0
+            } else {
+                style & !WS_EX_TRANSPARENT.0
+            };
+            if new != style {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, new as i32);
+            }
+        }
+    }
+
     /// Hide the window.
     pub fn hide(&self) {
         // SAFETY: valid window handle.
@@ -1573,6 +1850,14 @@ impl ClockWindow {
                         offset_x,
                         offset_y,
                     );
+                    // While the user moves this clock with the mouse, the
+                    // draw keeps the current position.
+                    let dragged = DRAG_HWND.load(Ordering::Relaxed) == self.hwnd;
+                    let (x, y) = if dragged {
+                        window_rect(hwnd).map_or((x, y), |r| (r.left, r.top))
+                    } else {
+                        (x, y)
+                    };
                     let position = POINT { x, y };
                     let window_size = SIZE {
                         cx: width,
@@ -1588,7 +1873,7 @@ impl ClockWindow {
                     let updated = UpdateLayeredWindow(
                         hwnd,
                         None,
-                        Some(&position),
+                        (!dragged).then_some(&position as *const POINT),
                         Some(&window_size),
                         Some(dc),
                         Some(&source),
