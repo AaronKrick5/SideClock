@@ -2,6 +2,21 @@
 
 The release workflow uses the section of a version as its release notes.
 
+## [1.2.0] - unreleased
+
+- Initial setup: if the taskbar hides automatically, SideClock asks if the clock goes above the
+  taskbar (50 px from the bottom edge) or at the bottom edge (10 px, the taskbar covers it when it
+  slides up). If the taskbar is always in view, the clock goes above it. Existing settings do not
+  change after the update.
+- "Lock position" in the menu (on by default). With the position unlocked, drag a clock with the
+  left mouse button to a new place on its monitor. SideClock saves the nearest edges and the
+  distances, so the Position tab shows the new place. A clock that uses the default settings gets
+  its own settings, except on a PC with only one monitor: then the default settings change.
+- Click-through per monitor (Settings > System > Monitors, and in the menu): mouse clicks go
+  through the clock to the window below it. Use the tray icon for the menu. Click-through is off
+  while the position is unlocked.
+- The settings window is a little higher by default (800 points), for the new monitor option.
+
 ## [1.1.2] - 2026-12-17
 
 - Exit also closes an open settings window, so no SideClock process stays running (for example

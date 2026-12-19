@@ -28,8 +28,9 @@ clock on the monitors you choose, and nothing on the rest.
 2. Put the file in a folder of your own, for example `%LOCALAPPDATA%\Programs\SideClock`. You
    can rename it to `SideClock.exe`. Use a folder that you can write to without administrator
    rights (not `Program Files`), so that updates can replace the file.
-3. Start it. At the first start SideClock asks which monitors get a clock, if it should
-   start when you sign in, and if it should check GitHub for updates once a week.
+3. Start it. At the first start SideClock asks which monitors get a clock, if the clock goes
+   above an auto-hiding taskbar, if it should start when you sign in, and if it should check
+   GitHub for updates once a week.
 
 The program file is not signed yet (see [Code signing policy](#code-signing-policy)). When you
 start it the first time, Windows can show "Windows protected your PC". Select **More info**, then
@@ -45,7 +46,11 @@ Get-FileHash .\SideClock-x64.exe -Algorithm SHA256
 ## Use
 
 - Right-click the clock or the SideClock tray icon for the menu: clock per monitor, date,
-  seconds, Settings, Check for updates, Exit.
+  seconds, Lock position, click-through per monitor, Settings, Check for updates, Exit.
+- To move a clock with the mouse, turn off **Lock position** in the menu, drag the clock, then
+  turn **Lock position** on again.
+- **Click-through** (per monitor) lets mouse clicks go through the clock. The right-click menu
+  then opens only from the tray icon.
 - **Settings** has the tabs System (general options, monitors, about), Format, Appearance, and
   Position. Changes apply at once.
 - **Initial setup** (Settings > System > Monitors) asks the first-start questions again.

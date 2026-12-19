@@ -229,6 +229,11 @@ pub struct MonitorSetting {
     /// written to the file when off. Not used by desktop-only clocks.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub hide_on_fullscreen: bool,
+    /// True if mouse clicks go through the clock to the window below it
+    /// (build P1, user decision 2026-12-19: per monitor, off by default).
+    /// Not in effect while the position is unlocked.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub click_through: bool,
 }
 
 impl MonitorSetting {
@@ -242,6 +247,7 @@ impl MonitorSetting {
             custom: None,
             desktop_only: false,
             hide_on_fullscreen: true,
+            click_through: false,
         }
     }
 }
@@ -268,6 +274,11 @@ pub struct Config {
     /// placement). Off by default (user decision 2026-12-16).
     #[serde(default)]
     pub developer_log: bool,
+    /// Clock position locked (build P1, user decision 2026-12-19: one
+    /// setting for all clocks, locked by default). Unlocked: a clock can be
+    /// moved with the mouse, and click-through is not in effect.
+    #[serde(default = "default_true")]
+    pub position_locked: bool,
     /// Default settings for all clocks (FR-23). A monitor can have its own.
     #[serde(default)]
     pub defaults: ClockSettings,
@@ -348,6 +359,7 @@ impl Default for Config {
             favorite_fonts: Vec::new(),
             check_updates: true,
             developer_log: false,
+            position_locked: true,
             defaults: ClockSettings::default(),
             monitors: Vec::new(),
         }
@@ -562,6 +574,47 @@ impl Config {
             None => {
                 self.monitors.push(MonitorSetting {
                     hide_on_fullscreen: hide,
+                    ..MonitorSetting::new(model, instance, name)
+                });
+                true
+            }
+        }
+    }
+
+    /// True if clicks go through the clock on this monitor (saved choice;
+    /// the caller also checks the position lock).
+    pub fn is_click_through(
+        &self,
+        model: &str,
+        instance: &str,
+        connected_same_model: usize,
+    ) -> bool {
+        self.find(model, instance, connected_same_model)
+            .is_some_and(|i| self.monitors[i].click_through)
+    }
+
+    /// Set the click-through choice for one monitor. A monitor that is not in
+    /// the file is added with no clock. Returns true if the settings changed.
+    pub fn set_click_through(
+        &mut self,
+        model: &str,
+        instance: &str,
+        name: &str,
+        connected_same_model: usize,
+        click_through: bool,
+    ) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        match self.find(model, instance, connected_same_model) {
+            Some(i) => {
+                let changed = self.monitors[i].click_through != click_through;
+                self.monitors[i].click_through = click_through;
+                changed
+            }
+            None => {
+                self.monitors.push(MonitorSetting {
+                    click_through,
                     ..MonitorSetting::new(model, instance, name)
                 });
                 true
@@ -1067,6 +1120,41 @@ mod tests {
         let back = Config::parse(&text).unwrap();
         assert!(back.is_desktop_only("gsm7727", "a", 1));
         assert!(!back.is_desktop_only("dela246", "b", 1));
+    }
+
+    #[test]
+    fn click_through_is_per_monitor_and_kept() {
+        let mut c = Config::default();
+        c.set_enabled("gsm7727", "a", "LG", 1, true);
+        c.set_enabled("dela246", "b", "Dell", 1, true);
+        assert!(!c.is_click_through("gsm7727", "a", 1));
+        assert!(c.set_click_through("gsm7727", "a", "LG", 1, true));
+        assert!(!c.set_click_through("gsm7727", "a", "LG", 1, true));
+        assert!(!c.is_click_through("dela246", "b", 1));
+        c.set_enabled("gsm7727", "a", "LG", 1, false);
+        c.set_enabled("gsm7727", "a", "LG", 1, true);
+        assert!(c.is_click_through("gsm7727", "a", 1));
+        // Off is not written to the file.
+        let text = serde_json::to_string(&c).unwrap();
+        assert_eq!(text.matches("click_through").count(), 1);
+        let back = Config::parse(&text).unwrap();
+        assert!(back.is_click_through("gsm7727", "a", 1));
+        // Unknown monitor: added with no clock.
+        assert!(c.set_click_through("abc1234", "c", "X", 1, true));
+        assert!(!c.is_enabled("abc1234", "c", 1));
+    }
+
+    #[test]
+    fn position_is_locked_by_default_and_in_old_files() {
+        assert!(Config::default().position_locked);
+        let c = Config::parse(r#"{"version":2,"monitors":[]}"#).unwrap();
+        assert!(c.position_locked);
+        let unlocked = Config {
+            position_locked: false,
+            ..Config::default()
+        };
+        let text = serde_json::to_string(&unlocked).unwrap();
+        assert!(!Config::parse(&text).unwrap().position_locked);
     }
 
     #[test]

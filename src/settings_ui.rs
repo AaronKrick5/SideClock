@@ -102,7 +102,7 @@ pub struct SettingsState {
 
 /// Size of the settings window at start (points, inner size). All tabs fit
 /// without scrolling (test `every_tab_fits_the_default_window_size`).
-pub const WINDOW_SIZE: [f32; 2] = [800.0, 760.0];
+pub const WINDOW_SIZE: [f32; 2] = [800.0, 800.0];
 /// Smallest size of the settings window. Tabs then scroll.
 pub const MIN_WINDOW_SIZE: [f32; 2] = [480.0, 360.0];
 /// Space kept free above and below the window when it grows at start.
@@ -349,6 +349,29 @@ impl SettingsState {
                     &m.name,
                     m.same_model,
                     hide,
+                );
+            }
+            // Build P1 (user decision 2026-12-19): per monitor, off by default.
+            let mut click_through =
+                self.config
+                    .is_click_through(&m.model, &m.instance, m.same_model);
+            let label = if self.config.position_locked {
+                "Click-through"
+            } else {
+                "Click-through (off while the position is unlocked)"
+            };
+            if ui
+                .add_enabled(enabled, egui::Checkbox::new(&mut click_through, label))
+                .on_hover_text(CLICK_THROUGH_HELP)
+                .on_disabled_hover_text(CLICK_THROUGH_HELP)
+                .changed()
+            {
+                self.config.set_click_through(
+                    &m.model,
+                    &m.instance,
+                    &m.name,
+                    m.same_model,
+                    click_through,
                 );
             }
             let mut own = self
@@ -769,12 +792,18 @@ of a problem (full-screen check, clock placement). Off for normal use.";
 
 /// Hover text of the "Initial setup" button.
 const SETUP_HELP: &str = "Asks the first-start questions again: a clock on each monitor \
-(yes or no), then the start at sign-in.";
+(yes or no), the clock above or below an auto-hiding taskbar, the start at sign-in, and the \
+weekly update check.";
 
 /// Hover text of the "Always on top" checkbox.
 const ON_TOP_HELP: &str = "On: the clock is in front of all windows (below the taskbar). \
 Off: the clock is behind all windows and shows only where the desktop is visible, in front \
 of the desktop icons.";
+
+/// Hover text of the "Click-through" checkbox.
+const CLICK_THROUGH_HELP: &str = "On: mouse clicks go through the clock to the window below \
+it. A right-click on the clock then does not open the menu: use the SideClock icon in the \
+notification area. Not in effect while the position is unlocked (menu > Lock position).";
 
 /// Hover text of the "Hide on full-screen" checkbox.
 const HIDE_HELP: &str = "On: the clock hides while a full-screen program (for example a \
@@ -930,6 +959,7 @@ fn position_controls(ui: &mut Ui, s: &mut ClockSettings) {
             ui.end_row();
         });
     ui.weak("Distances are in pixels at 100 % Windows scaling.");
+    ui.weak("To move a clock with the mouse, turn off \"Lock position\" in the SideClock menu.");
 }
 
 #[cfg(test)]

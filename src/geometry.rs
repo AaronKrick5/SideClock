@@ -63,6 +63,47 @@ pub fn place(
     )
 }
 
+/// Convert a size in pixels back to device-independent units (96 per inch).
+pub fn unscale(value: i32, dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.max(1));
+    ((i64::from(value) * 96 + dpi / 2) / dpi) as i32
+}
+
+/// Position settings for a clock window that the user dropped at `window`
+/// (build P1, user decisions 2026-12-19): the nearer top or bottom edge, and
+/// the nearer left or right edge. The clock is centered only when its center
+/// is at most `center_snap` pixels from the monitor center, so that it stays
+/// where the user dropped it. Offsets are in units of 1/96 inch (the unit of
+/// the settings). For a centered clock `offset_x` is the old value.
+pub fn placement_from_window(
+    monitor: Rect,
+    window: Rect,
+    dpi: u32,
+    center_snap: i32,
+    old_offset_x: i32,
+) -> (VerticalEdge, HorizontalPosition, i32, i32) {
+    let limit = |pixels: i32| unscale(pixels.max(0), dpi).min(crate::config::MAX_OFFSET);
+    let top_gap = window.top - monitor.top;
+    let bottom_gap = monitor.bottom - window.bottom;
+    let (vertical, offset_y) = if top_gap < bottom_gap {
+        (VerticalEdge::Top, limit(top_gap))
+    } else {
+        (VerticalEdge::Bottom, limit(bottom_gap))
+    };
+    let window_center = window.left + window.width() / 2;
+    let monitor_center = monitor.left + monitor.width() / 2;
+    let left_gap = window.left - monitor.left;
+    let right_gap = monitor.right - window.right;
+    let (horizontal, offset_x) = if (window_center - monitor_center).abs() <= center_snap {
+        (HorizontalPosition::Center, old_offset_x)
+    } else if left_gap < right_gap {
+        (HorizontalPosition::Left, limit(left_gap))
+    } else {
+        (HorizontalPosition::Right, limit(right_gap))
+    };
+    (vertical, horizontal, offset_x, offset_y)
+}
+
 /// A point that is always inside the clock window: near the corner (or edge
 /// center) where the clock is anchored. `inset` is a distance that is smaller
 /// than the padding of the clock box. Used to find the window below the clock
@@ -309,6 +350,75 @@ mod tests {
             place(MAIN, 100, 30, V::Top, H::Left, 5000, 5000),
             (2460, 1410)
         );
+    }
+
+    fn window_at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    #[test]
+    fn unscale_is_the_reverse_of_scale() {
+        assert_eq!(unscale(15, 144), 10);
+        assert_eq!(unscale(75, 144), 50);
+        assert_eq!(unscale(10, 96), 10);
+        for dpi in [96, 120, 144, 168, 192] {
+            for v in [0, 1, 10, 50, 333, 2000] {
+                assert_eq!(unscale(scale(v, dpi), dpi), v, "{v} at {dpi}");
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_clock_gets_the_nearest_edges() {
+        // Lower left part of the LG monitor.
+        let p = placement_from_window(LEFT, window_at(-3300, 1300, 100, 30), 96, 16, 10);
+        assert_eq!(p, (V::Bottom, H::Left, 140, 110));
+        // Upper right part.
+        let p = placement_from_window(LEFT, window_at(-300, 20, 100, 30), 96, 16, 10);
+        assert_eq!(p, (V::Top, H::Right, 200, 20));
+        // Near the center: centered, the old side offset stays.
+        let p = placement_from_window(LEFT, window_at(-1770 + 10, 700, 100, 30), 96, 16, 77);
+        assert_eq!(p, (V::Top, H::Center, 77, 700));
+        // Outside the snap distance: stays where it is.
+        let p = placement_from_window(LEFT, window_at(-1770 - 40, 700, 100, 30), 96, 16, 77);
+        assert_eq!(p, (V::Top, H::Left, 1630, 700));
+    }
+
+    #[test]
+    fn dropped_clock_comes_back_to_the_same_place() {
+        // 4K monitor at 150 %: offsets in settings units, then placed again.
+        let main = Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        for (x, y) in [(15, 2085), (3000, 30), (1200, 1500), (3700, 2100)] {
+            let w = window_at(x, y, 120, 45);
+            let (v, h, ox, oy) = placement_from_window(main, w, 144, 24, 10);
+            let (px, py) = place(main, 120, 45, v, h, scale(ox, 144), scale(oy, 144));
+            assert!(
+                (px - x).abs() <= 1 && (py - y).abs() <= 1,
+                "{x},{y} -> {px},{py}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropped_clock_offsets_are_limited() {
+        let wide = Rect {
+            left: 0,
+            top: 0,
+            right: 9000,
+            bottom: 1000,
+        };
+        let p = placement_from_window(wide, window_at(4000, 0, 100, 30), 96, 16, 10);
+        assert_eq!(p, (V::Top, H::Left, crate::config::MAX_OFFSET, 0));
     }
 
     #[test]
