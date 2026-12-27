@@ -19,12 +19,12 @@ RATE = 16000  # Enough for matching; interpolation gives a resolution below one 
 MIN_CONFIDENCE = 1.5
 
 
-def decode(path, channels, start, duration):
+def decode(path, channels, start=0, duration=None, rate=RATE):
     """Decode a file with ffmpeg to float samples, one row per channel."""
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start)]
     if duration:
         cmd += ["-t", str(duration)]
-    cmd += ["-i", path, "-map", "0:a:0", "-ac", str(channels), "-ar", str(RATE), "-f", "f32le", "-"]
+    cmd += ["-i", path, "-map", "0:a:0", "-ac", str(channels), "-ar", str(rate), "-f", "f32le", "-"]
     try:
         result = subprocess.run(cmd, capture_output=True)
     except FileNotFoundError:
@@ -32,7 +32,7 @@ def decode(path, channels, start, duration):
     if result.returncode:
         raise ValueError(f"cannot read {path}: {result.stderr.decode(errors='replace').strip()}")
     audio = np.frombuffer(result.stdout, np.float32).reshape(-1, channels).T
-    if audio.shape[1] < RATE // 10:
+    if audio.shape[1] < rate // 10:
         raise ValueError(f"{path}: less than 0.1 s of audio in the selected range")
     return audio
 
